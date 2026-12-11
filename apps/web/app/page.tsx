@@ -17,7 +17,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 const starterQuestions = ['Summarize my documents', 'What can you help me with?', 'Help me write something'];
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_PDF_BYTES = 500 * 1024 * 1024;
 
 export default function Home() {
   const [user, setUser] = useState<{ email: string } | null>(null);
@@ -35,6 +35,7 @@ export default function Home() {
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [stagedFile, setStagedFile] = useState<File | null>(null);
   const [attachedFile, setAttachedFile] = useState<{ id: string | null; name: string } | null>(null);
   const [error, setError] = useState('');
@@ -131,11 +132,12 @@ export default function Home() {
     }
     if (file.size > MAX_PDF_BYTES) {
       setStagedFile(null); setAttachedFile(null);
-      setError('This PDF is larger than 10 MB. Choose a smaller file.');
+      setError('This PDF is larger than 500 MB. Choose a smaller file.');
       if (fileInput.current) fileInput.current.value = '';
       return;
     }
     setError(''); setStagedFile(file); setAttachedFile({ id: null, name: file.name });
+    setUploadProgress(0);
     if (fileInput.current) fileInput.current.value = '';
   }
 
@@ -159,13 +161,33 @@ export default function Home() {
       let sendDocumentId = attachedFile?.id || undefined;
       if (stagedFile) {
         setUploading(true);
-        const body = new FormData(); body.append('file', stagedFile);
         const replacing = replaceId.current;
-        const uploaded = await api<{ id: string }>(replacing ? `/documents/${replacing}` : '/documents', { method: replacing ? 'PUT' : 'POST', body });
+        const chunkSize = 1 * 1024 * 1024;
+        const totalChunks = Math.ceil(stagedFile.size / chunkSize);
+        const upload = await api<{ uploadId: string }>(`/uploads`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileName: stagedFile.name, fileSize: stagedFile.size, totalChunks, replacingDocumentId: replacing || undefined })
+        });
+        for (let index = 0; index < totalChunks; index++) {
+          let sent = false;
+          for (let retry = 0; retry < 3 && !sent; retry++) {
+            try {
+              const body = new FormData(); body.append('chunk', stagedFile.slice(index * chunkSize, Math.min(stagedFile.size, (index + 1) * chunkSize)), stagedFile.name);
+              await api(`/uploads/${upload.uploadId}/chunks/${index}`, { method: 'PUT', body });
+              sent = true;
+            } catch (error) {
+              if (retry === 2) throw error;
+              await new Promise(resolve => setTimeout(resolve, 500 * (retry + 1)));
+            }
+          }
+          setUploadProgress(Math.round(((index + 1) / totalChunks) * 100));
+        }
+        const uploaded = await api<{ id: string }>(`/uploads/${upload.uploadId}/complete`, { method: 'POST' });
         sendDocumentId = uploaded.id;
         setStagedFile(null); replaceId.current = null;
         setAttachedFile({ id: uploaded.id, name: stagedFile.name });
         setUploading(false);
+        setUploadProgress(100);
         let ready = false;
         for (let attempt = 0; attempt < 90; attempt++) {
           const currentDocs = await api<Doc[]>('/documents');
@@ -190,7 +212,7 @@ export default function Home() {
       setAttachedFile(null);
       await refresh();
     } catch (err) { setError((err as Error).message); setQuestion(text); await refresh().catch(() => {}); }
-    finally { setUploading(false); setBusy(false); }
+    finally { setUploading(false); setUploadProgress(0); setBusy(false); }
   }
 
   async function logout() {
@@ -266,9 +288,9 @@ export default function Home() {
           </div>
         </div>
         <div className="shrink-0 bg-white px-4 pb-3 pt-2 md:px-10"><form className="mx-auto max-w-3xl rounded-[26px] border border-[#e5e5e5] bg-[#f8f8f8] px-3 py-2 shadow-sm focus-within:border-[#bbb]" onSubmit={event => { event.preventDefault(); void ask(); }}>
-          {attachedFile && <div className="mb-2 flex max-w-xs items-center gap-3 rounded-xl border border-[#e1e1e1] bg-white px-3 py-2 text-left"><FileText size={20} className="shrink-0 text-[#555]" /><div className="min-w-0 flex-1"><div className="truncate text-sm font-medium" title={attachedFile.name}>{attachedFile.name}</div><div className="text-xs text-[#777]">{uploading ? 'Uploading PDF…' : stagedFile ? 'Ready to send' : !attachedFile.id || docs.find(doc => doc.id === attachedFile.id)?.processing ? 'Processing PDF…' : docs.find(doc => doc.id === attachedFile.id)?.status === 'failed' ? 'Processing failed' : 'Available in your library'}</div></div><button type="button" disabled={busy} onClick={() => { setAttachedFile(null); setStagedFile(null); replaceId.current = null; }} aria-label="Remove file from composer" title={stagedFile ? 'Remove selected PDF' : 'Dismiss preview; PDF stays in your library'} className="rounded-full p-1 text-[#777] hover:bg-[#eee] disabled:opacity-50"><X size={15} /></button></div>}
+          {attachedFile && <div className="mb-2 flex max-w-xs items-center gap-3 rounded-xl border border-[#e1e1e1] bg-white px-3 py-2 text-left"><FileText size={20} className="shrink-0 text-[#555]" /><div className="min-w-0 flex-1"><div className="truncate text-sm font-medium" title={attachedFile.name}>{attachedFile.name}</div><div className="text-xs text-[#777]">{uploading ? `Uploading PDF… ${uploadProgress}%` : stagedFile ? 'Ready to send' : !attachedFile.id || docs.find(doc => doc.id === attachedFile.id)?.processing ? 'Processing PDF…' : docs.find(doc => doc.id === attachedFile.id)?.status === 'failed' ? 'Processing failed' : 'Available in your library'}</div></div><button type="button" disabled={busy} onClick={() => { setAttachedFile(null); setStagedFile(null); replaceId.current = null; }} aria-label="Remove file from composer" title={stagedFile ? 'Remove selected PDF' : 'Dismiss preview; PDF stays in your library'} className="rounded-full p-1 text-[#777] hover:bg-[#eee] disabled:opacity-50"><X size={15} /></button></div>}
           <div className="flex items-center gap-2"><button type="button" disabled={busy} onClick={() => chooseFile()} aria-label="Attach PDF" title="Attach PDF" className="rounded-full p-2 hover:bg-[#e9e9e9] disabled:opacity-50"><Plus size={20} /></button><input aria-label="Message Clarity" value={question} onChange={event => setQuestion(event.target.value)} disabled={busy} maxLength={1000} placeholder={stagedFile ? 'Ask about this PDF (optional)' : 'Message Clarity'} className="min-w-0 flex-1 bg-transparent px-1 py-2 text-sm outline-none placeholder:text-[#888] disabled:opacity-60" /><button aria-label="Send message" type="submit" disabled={(!question.trim() && !stagedFile) || busy} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#202123] text-white disabled:bg-[#ccc]"><Send size={16} /></button></div>
-        </form><p className="mx-auto mt-2 max-w-3xl text-center text-[11px] text-[#999]">PDFs up to 10 MB · Clarity can make mistakes. Check important information.</p></div>
+        </form><p className="mx-auto mt-2 max-w-3xl text-center text-[11px] text-[#999]">PDFs up to 500 MB · Clarity can make mistakes. Check important information.</p></div>
       </main>
     </div>
   );

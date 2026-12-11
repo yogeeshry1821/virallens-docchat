@@ -6,7 +6,7 @@ export async function extract(buffer: Buffer): Promise<{ pageCount: number; chun
   const task = getDocument({ data: new Uint8Array(buffer), useSystemFonts: true, disableFontFace: true });
   const pdf = await task.promise;
   try {
-    if (pdf.numPages > 150) throw new Error('PDF exceeds the 150-page limit');
+    if (pdf.numPages > 1000) throw new Error('PDF exceeds the 1000-page limit');
     const chunks: PageChunk[] = [];
     for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
       const page = await pdf.getPage(pageNumber);
@@ -37,7 +37,7 @@ export async function extract(buffer: Buffer): Promise<{ pageCount: number; chun
       page.cleanup();
     }
     if (!chunks.length) throw new Error('No selectable text found. Scanned PDFs need OCR, which this version does not support.');
-    if (chunks.length > 700) throw new Error('PDF exceeds the 700-chunk limit');
+    if (chunks.length > 10000) throw new Error('PDF exceeds the 10000-chunk limit');
     return { pageCount: pdf.numPages, chunks };
   } finally { await pdf.destroy(); }
 }

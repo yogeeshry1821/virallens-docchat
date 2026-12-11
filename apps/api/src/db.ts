@@ -40,6 +40,18 @@ db.exec(`CREATE TABLE IF NOT EXISTS chats (
   title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id,updated_at);`);
+db.exec(`CREATE TABLE IF NOT EXISTS upload_sessions (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  file_name TEXT NOT NULL, file_size INTEGER NOT NULL, total_chunks INTEGER NOT NULL,
+  chunk_size INTEGER NOT NULL, replacing_document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK(status IN ('uploading','completed','failed','cancelled')),
+  created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upload_chunks (
+  upload_id TEXT NOT NULL REFERENCES upload_sessions(id) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL, bytes BLOB NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY (upload_id, chunk_index)
+);`);
 const columns = db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
 if (!columns.some(column => column.name === 'chat_id')) {
   // Keep existing conversations when upgrading an already populated database.
