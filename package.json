@@ -1,0 +1,13 @@
+{
+  "name": "virallens-docchat",
+  "private": true,
+  "workspaces": ["apps/*"],
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c cyan,magenta \"npm run dev -w @docchat/api\" \"npm run dev -w @docchat/web\"",
+    "build": "npm run build -w @docchat/api && npm run build -w @docchat/web",
+    "start": "concurrently -k -n api,web -c cyan,magenta \"npm run start -w @docchat/api\" \"npm run start -w @docchat/web\"",
+    "test": "npm run test -w @docchat/api",
+    "typecheck": "npm run typecheck -w @docchat/api && npm run typecheck -w @docchat/web"
+  },
+  "devDependencies": {"concurrently": "^9.2.1", "typescript": "^5.9.3"}
+}
