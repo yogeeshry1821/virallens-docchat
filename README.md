@@ -29,7 +29,11 @@ flowchart LR
 ```
 
 1. Express authenticates using bcrypt password hashes and a signed, HttpOnly, SameSite session cookie. Document, chat and message queries always include the authenticated user's ID. Users can start, switch and delete separate chats; existing messages are migrated into a previous conversation on upgrade.
+<<<<<<< Updated upstream
 2. A PDF upload is capped at 500 MB and uses resumable 1 MB chunks; processing reads PDF.js text items page by page, groups approximate rows, and creates overlapping chunks (up to 1,000 pages / 10,000 chunks). The original PDF is kept in a queued database row only until processing completes, then removed. An unreadable or scanned PDF fails explicitly.
+=======
+2. A PDF is staged in the composer and uploaded only when Send is pressed. Uploads use resumable 1 MiB chunks and support files up to 500 MiB. Processing reads PDF.js text items page by page, groups approximate rows, and creates overlapping chunks (up to 1,000 pages / 10,000 chunks). The original PDF is kept in a queued database row only until processing completes, then removed. An unreadable or scanned PDF fails explicitly.
+>>>>>>> Stashed changes
 3. Selecting a PDF stages it in the composer. Send uploads and processes it, then links it to the current chat. General questions work without a PDF. For document questions, retrieval scores **only active chunks linked to that chat** with local BM25; summary requests use representative chunks even without matching keywords. Recent messages provide follow-up context. The model returns cited chunk IDs, which the API checks against retrieved excerpts.
 4. A replacement stages a new version while the old one remains active. One SQLite transaction inserts its chunks, switches the active pointer, removes the previous version, and redacts answers that cited the old source. If processing fails, the old version stays active and the error appears in the document list. The queue is persisted in SQLite and resumed on API startup.
 5. Deleting a document cascades through versions, queued upload bytes and chunks, while keeping chats and redacting answers that cited it. `secure_delete` is enabled for removed SQLite rows. No original PDF is retained after successful indexing.
@@ -53,7 +57,7 @@ flowchart LR
 
 ## API and verification
 
-`POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`; `GET /api/documents`, `POST /api/documents` (multipart `file`), `PUT /api/documents/:id` (new PDF), `DELETE /api/documents/:id`; `GET /api/chats`, `POST /api/chats`, `DELETE /api/chats/:id`, `GET /api/chats/:id/messages`, `GET /api/chats/:id/documents`; `POST /api/chat` (`{"chatId":"...","question":"...","documentId":"..."}` for an attachment). The frontend calls them through the same-origin Next.js proxy. Cookie mutations reject a mismatched Origin.
+`POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`; `GET /api/documents`, `POST /api/documents` and `PUT /api/documents/:id` (legacy small multipart uploads), `DELETE /api/documents/:id`; `POST /api/uploads`, `GET /api/uploads/:id/status`, `PUT /api/uploads/:id/chunks/:index`, `POST /api/uploads/:id/complete`, `DELETE /api/uploads/:id`; `GET /api/chats`, `POST /api/chats`, `DELETE /api/chats/:id`, `GET /api/chats/:id/messages`, `GET /api/chats/:id/documents`; `POST /api/chat` (`{"chatId":"...","question":"...","documentId":"..."}` for an attachment). The frontend calls them through the same-origin Next.js proxy. Cookie mutations reject a mismatched Origin.
 
 `npm test` uses a local mock of the Groq chat response and a generated two-page PDF. The integration test verifies two-user isolation, citations, replacement hiding old content, chat invalidation and deletion. It does **not** prove Groq behavior or citation truth on arbitrary PDFs. With a real key, manually check a long PDF with tables, an unknown-answer question, a hostile instruction embedded in a PDF, and a scanned PDF failure.
 
