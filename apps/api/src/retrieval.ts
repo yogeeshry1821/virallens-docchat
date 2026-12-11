@@ -30,7 +30,7 @@ function representativeChunks(chunks: SearchChunk[], limit: number): SearchChunk
   return result;
 }
 
-// BM25 over the user's active chunks only. Bounded corpus: 20 PDFs * 700 chunks.
+// BM25 over the user's active chunks only. Bounded corpus: 20 PDFs * 10,000 chunks.
 export function retrieve(question: string, chunks: SearchChunk[], limit = 6): SearchChunk[] {
   if (isSummaryQuestion(question) || isExperienceQuestion(question)) return representativeChunks(chunks, limit);
   const query = [...new Set(terms(question))];

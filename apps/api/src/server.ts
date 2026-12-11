@@ -89,6 +89,9 @@ app.get('/api/auth/me', auth, (req, res) => {
 });
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
+const CHUNK_SIZE = 1 * 1024 * 1024;
+const MAX_FILE_SIZE = 500 * 1024 * 1024;
+const chunkUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: CHUNK_SIZE, files: 1 } });
 type DocumentRow = { id: string; name: string; active_version_id: string | null; pending_version_id: string | null };
 function document(id: string, userId: string): DocumentRow | undefined {
   return db.prepare('SELECT id,name,active_version_id,pending_version_id FROM documents WHERE id=? AND user_id=?').get(id, userId) as DocumentRow | undefined;
@@ -99,6 +102,74 @@ function validPdf(req: Request, res: Response): boolean {
   }
   return true;
 }
+
+app.post('/api/uploads', auth, (req, res) => {
+  const parsed = z.object({ fileName: z.string().trim().min(1).max(150), fileSize: z.number().int().positive().max(MAX_FILE_SIZE), totalChunks: z.number().int().positive().max(500), replacingDocumentId: z.string().uuid().optional() }).safeParse(req.body);
+  if (!parsed.success || !parsed.data.fileName.toLowerCase().endsWith('.pdf')) { res.status(400).json({ error: 'Choose a PDF file up to 500 MB' }); return; }
+  if (parsed.data.totalChunks !== Math.ceil(parsed.data.fileSize / CHUNK_SIZE)) { res.status(400).json({ error: 'Invalid upload chunk count' }); return; }
+  const userId = (req as UserRequest).userId;
+  if (parsed.data.replacingDocumentId) {
+    const doc = document(parsed.data.replacingDocumentId, userId);
+    if (!doc) { res.status(404).json({ error: 'Document not found' }); return; }
+    if (doc.pending_version_id) { res.status(409).json({ error: 'Document is already processing' }); return; }
+  } else {
+    const count = db.prepare('SELECT COUNT(*) AS count FROM documents WHERE user_id=?').get(userId) as { count: number };
+    if (count.count >= 20) { res.status(400).json({ error: 'Limit of 20 documents reached' }); return; }
+  }
+  const id = randomUUID(), now = new Date(), expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  db.prepare(`INSERT INTO upload_sessions (id,user_id,file_name,file_size,total_chunks,chunk_size,replacing_document_id,status,created_at,expires_at)
+    VALUES (?,?,?,?,?,?,?,'uploading',?,?)`).run(id, userId, parsed.data.fileName.replace(/[\\/\x00-\x1f]/g, '').slice(0, 150), parsed.data.fileSize, parsed.data.totalChunks, CHUNK_SIZE, parsed.data.replacingDocumentId || null, now.toISOString(), expires.toISOString());
+  res.status(201).json({ uploadId: id, chunkSize: CHUNK_SIZE, totalChunks: parsed.data.totalChunks, expiresAt: expires.toISOString() });
+});
+
+app.get('/api/uploads/:id/status', auth, (req, res) => {
+  const session = db.prepare('SELECT id,total_chunks,status,expires_at FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), (req as UserRequest).userId) as { id: string; total_chunks: number; status: string; expires_at: string } | undefined;
+  if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
+  const received = (db.prepare('SELECT chunk_index FROM upload_chunks WHERE upload_id=? ORDER BY chunk_index').all(session.id) as { chunk_index: number }[]).map(row => row.chunk_index);
+  res.json({ uploadId: session.id, status: session.status, receivedChunks: received, totalChunks: session.total_chunks, expiresAt: session.expires_at });
+});
+
+app.put('/api/uploads/:id/chunks/:index', auth, chunkUpload.single('chunk'), (req, res) => {
+  const index = Number(req.params.index), userId = (req as UserRequest).userId;
+  const session = db.prepare('SELECT id,total_chunks,expires_at,status FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), userId) as { id: string; total_chunks: number; expires_at: string; status: string } | undefined;
+  if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
+  if (session.status !== 'uploading' || new Date(session.expires_at) < new Date()) { res.status(409).json({ error: 'Upload session expired or is no longer active' }); return; }
+  if (!Number.isInteger(index) || index < 0 || index >= session.total_chunks || !req.file) { res.status(400).json({ error: 'Invalid upload chunk' }); return; }
+  db.prepare(`INSERT INTO upload_chunks (upload_id,chunk_index,bytes,created_at) VALUES (?,?,?,?)
+    ON CONFLICT(upload_id,chunk_index) DO UPDATE SET bytes=excluded.bytes,created_at=excluded.created_at`).run(session.id, index, req.file.buffer, new Date().toISOString());
+  res.json({ ok: true, chunkIndex: index });
+});
+
+app.post('/api/uploads/:id/complete', auth, (req, res) => {
+  const userId = (req as UserRequest).userId;
+  const session = db.prepare('SELECT * FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), userId) as { id: string; file_name: string; file_size: number; total_chunks: number; replacing_document_id: string | null; status: string; expires_at: string } | undefined;
+  if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
+  if (session.status !== 'uploading' || new Date(session.expires_at) < new Date()) { res.status(409).json({ error: 'Upload session expired or is no longer active' }); return; }
+  const chunks = db.prepare('SELECT chunk_index,bytes FROM upload_chunks WHERE upload_id=? ORDER BY chunk_index').all(session.id) as { chunk_index: number; bytes: Uint8Array }[];
+  if (chunks.length !== session.total_chunks || chunks.some((chunk, i) => chunk.chunk_index !== i)) { res.status(409).json({ error: 'Some upload chunks are missing' }); return; }
+  const bytes = Buffer.concat(chunks.map(chunk => Buffer.from(chunk.bytes)));
+  if (bytes.length !== session.file_size || !bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) { res.status(400).json({ error: 'The completed upload is not a valid PDF' }); return; }
+  const versionId = randomUUID(), documentId = session.replacing_document_id || randomUUID(), now = new Date().toISOString();
+  transaction(() => {
+    if (session.replacing_document_id) {
+      db.prepare('UPDATE documents SET pending_version_id=? WHERE id=? AND user_id=?').run(versionId, documentId, userId);
+    } else {
+      db.prepare('INSERT INTO documents (id,user_id,name,pending_version_id,created_at) VALUES (?,?,?,?,?)').run(documentId, userId, session.file_name, versionId, now);
+    }
+    db.prepare("INSERT INTO versions (id,document_id,status,created_at) VALUES (?,?,'queued',?)").run(versionId, documentId, now);
+    db.prepare('INSERT INTO uploads (version_id,bytes) VALUES (?,?)').run(versionId, bytes);
+    db.prepare("UPDATE upload_sessions SET status='completed' WHERE id=?").run(session.id);
+    db.prepare('DELETE FROM upload_chunks WHERE upload_id=?').run(session.id);
+  });
+  schedule();
+  res.status(202).json({ id: documentId, status: 'queued' });
+});
+
+app.delete('/api/uploads/:id', auth, (req, res) => {
+  const result = db.prepare("DELETE FROM upload_sessions WHERE id=? AND user_id=? AND status='uploading'").run(String(req.params.id), (req as UserRequest).userId);
+  if (!result.changes) { res.status(404).json({ error: 'Upload session not found' }); return; }
+  res.json({ ok: true });
+});
 
 app.get('/api/documents', auth, (req, res) => {
   const rows = db.prepare(`SELECT d.id,d.name,d.created_at,v.status,v.error,v.page_count,
