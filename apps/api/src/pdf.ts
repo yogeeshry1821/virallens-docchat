@@ -31,13 +31,13 @@ export async function extract(buffer: Buffer): Promise<{ pageCount: number; chun
           if (boundary > start + 500) end = boundary;
         }
         chunks.push({ page: pageNumber, text: text.slice(start, end).trim() });
+        if (chunks.length > 10000) throw new Error('PDF exceeds the 10000-chunk limit');
         if (end === text.length) break;
         start = Math.max(start + 1, end - 150);
       }
       page.cleanup();
     }
     if (!chunks.length) throw new Error('No selectable text found. Scanned PDFs need OCR, which this version does not support.');
-    if (chunks.length > 10000) throw new Error('PDF exceeds the 10000-chunk limit');
     return { pageCount: pdf.numPages, chunks };
   } finally { await pdf.destroy(); }
 }

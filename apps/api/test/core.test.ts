@@ -29,3 +29,11 @@ test('retrieval filters irrelevant chunks and ranks exact source', () => {
   assert.deepEqual(retrieve('summarize', items).map(item => item.id), ['a', 'b']);
   assert.deepEqual(retrieve('What is this document about?', items).map(item => item.id), ['a', 'b']);
 });
+
+test('retrieval does not treat a single shared word as a competing source', () => {
+  const items = [
+    { id: 'policy', version_id: 'policy-v1', page: 2, name: 'policy.pdf', text: 'The annual review occurs in November.' },
+    { id: 'contract', version_id: 'contract-v1', page: 1, name: 'contract.pdf', text: 'The annual service fee is USD 120.' }
+  ];
+  assert.deepEqual(retrieve('What is the annual service fee?', items).map(item => item.id), ['contract']);
+});
