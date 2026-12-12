@@ -328,11 +328,17 @@ app.post('/api/chat', auth, chatLimit, async (req, res) => {
     if (!chatHasRoomFor(parsed.data.chatId, attached.id)) { res.status(409).json({ error: 'This chat already has 20 PDFs. Start a new chat to use another.' }); return; }
     db.prepare('INSERT OR IGNORE INTO chat_documents (chat_id,document_id) VALUES (?,?)').run(parsed.data.chatId, attached.id);
   }
+  const latest = db.prepare(`SELECT d.id FROM chat_documents cd
+    JOIN documents d ON d.id=cd.document_id AND d.user_id=?
+    JOIN versions v ON v.id=d.active_version_id
+    WHERE cd.chat_id=? ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1`)
+    .get(userId, parsed.data.chatId) as { id: string } | undefined;
+  const sourceDocumentId = parsed.data.documentId || latest?.id || null;
   const chunks = db.prepare(`SELECT c.id,c.version_id,c.page,c.text,d.name FROM chunks c
     JOIN documents d ON d.active_version_id=c.version_id
     JOIN chat_documents cd ON cd.document_id=d.id
-    WHERE d.user_id=? AND cd.chat_id=? AND (? IS NULL OR d.id=?) ORDER BY c.rowid`)
-    .all(userId, parsed.data.chatId, parsed.data.documentId || null, parsed.data.documentId || null) as SearchChunk[];
+    WHERE d.user_id=? AND cd.chat_id=? AND d.id=? ORDER BY c.rowid`)
+    .all(userId, parsed.data.chatId, sourceDocumentId) as SearchChunk[];
   const history = (db.prepare('SELECT role,body FROM messages WHERE chat_id=? AND user_id=? ORDER BY rowid DESC LIMIT 6')
     .all(parsed.data.chatId, userId) as { role: string; body: string }[]).reverse();
   const lastQuestion = [...history].reverse().find(item => item.role === 'user')?.body || '';
@@ -345,10 +351,7 @@ app.post('/api/chat', auth, chatLimit, async (req, res) => {
     (!chunks.length && matchesLibrary(parsed.data.question, userId)) ||
     (!chunks.length && /^\s*(?:and|what about|how about|does it|is it|when does it)\b/i.test(parsed.data.question) &&
       history.at(-1)?.body.startsWith('No PDF is attached to this chat.'));
-  const ambiguousSources = !parsed.data.documentId && new Set(selectedChunks.map(chunk => chunk.version_id)).size > 1;
-  const reply = ambiguousSources ?
-    { answer: 'Multiple PDFs are attached to this chat. Select one with Use in chat before asking a source question.', citations: [], supported: false } :
-    evidence.length ? await answer(parsed.data.question, evidence, history) :
+  const reply = evidence.length ? await answer(parsed.data.question, evidence, history) :
     chunks.length ? { answer: "I couldn't verify that from the PDFs attached to this chat.", citations: [], supported: false } :
     asksAboutDocuments ?
       { answer: 'No PDF is attached to this chat. Attach the document here to ask about its contents.', citations: [], supported: false } :

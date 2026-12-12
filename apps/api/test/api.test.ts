@@ -166,12 +166,13 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
       const linked = await request(`/chats/${firstChat}/documents`, alice, 'POST', JSON.stringify({ documentId: id }), { 'Content-Type': 'application/json' });
       assert.equal(linked.result.status, 201);
     }
-    const ambiguous = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat }), { 'Content-Type': 'application/json' });
-    assert.match(ambiguous.data.answer, /Multiple PDFs/);
-    assert.deepEqual(ambiguous.data.citations, []);
+    const latestAnswer = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat }), { 'Content-Type': 'application/json' });
+    assert.match(latestAnswer.data.answer, /20 days/);
+    assert.doesNotMatch(latestAnswer.data.answer, /10 days/);
+    assert.equal(latestAnswer.data.citations.length, 1);
     const absent = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the archive key for section 35?', chatId: firstChat }), { 'Content-Type': 'application/json' });
     assert.equal(absent.data.supported, false);
-    assert.doesNotMatch(absent.data.answer, /Multiple PDFs/);
+    assert.match(absent.data.answer, /couldn't verify/i);
     assert.deepEqual(absent.data.citations, []);
     const selectedTen = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat, documentId: ten.id }), { 'Content-Type': 'application/json' });
     assert.match(selectedTen.data.answer, /10 days/);
