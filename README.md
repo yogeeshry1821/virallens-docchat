@@ -29,12 +29,8 @@ flowchart LR
 ```
 
 1. Express authenticates using bcrypt password hashes and a signed, HttpOnly, SameSite session cookie. Document, chat and message queries always include the authenticated user's ID. Users can start, switch and delete separate chats; existing messages are migrated into a previous conversation on upgrade.
-<<<<<<< Updated upstream
-2. A PDF upload is capped at 500 MB and uses resumable 1 MB chunks; processing reads PDF.js text items page by page, groups approximate rows, and creates overlapping chunks (up to 1,000 pages / 10,000 chunks). The original PDF is kept in a queued database row only until processing completes, then removed. An unreadable or scanned PDF fails explicitly.
-=======
-2. A PDF is staged in the composer and uploaded only when Send is pressed. Uploads use resumable 1 MiB chunks and support files up to 500 MiB. Processing reads PDF.js text items page by page, groups approximate rows, and creates overlapping chunks (up to 1,000 pages / 10,000 chunks). The original PDF is kept in a queued database row only until processing completes, then removed. An unreadable or scanned PDF fails explicitly.
->>>>>>> Stashed changes
-3. Selecting a PDF stages it in the composer. Send uploads and processes it, then links it to the current chat. General questions work without a PDF. For document questions, retrieval scores **only active chunks linked to that chat** with local BM25; summary requests use representative chunks even without matching keywords. Recent messages provide follow-up context. The model returns cited chunk IDs, which the API checks against retrieved excerpts.
+2. A PDF is staged in the composer and uploaded only when Send is pressed. Uploads use resumable 1 MiB chunks and currently support files up to 25 MiB while the single-process ingestion path is memory-bound. Processing reads PDF.js text items page by page, groups approximate rows, and creates overlapping chunks (up to 1,000 pages / 10,000 chunks). These processing limits are independent of upload size. The original PDF is kept in a queued database row only until processing completes, then removed. An unreadable or scanned PDF fails explicitly.
+3. Selecting a PDF stages it in the composer. Send uploads and processes it, then links it to the current chat. General questions work in chats without a PDF. For document questions, retrieval scores **only active chunks linked to that chat** with local BM25; summary requests use representative chunks even without matching keywords. The model must return one exact excerpt quote and its chunk ID; the API checks both. If retrieval or quote validation fails, the answer fails closed.
 4. A replacement stages a new version while the old one remains active. One SQLite transaction inserts its chunks, switches the active pointer, removes the previous version, and redacts answers that cited the old source. If processing fails, the old version stays active and the error appears in the document list. The queue is persisted in SQLite and resumed on API startup.
 5. Deleting a document cascades through versions, queued upload bytes and chunks, while keeping chats and redacting answers that cited it. `secure_delete` is enabled for removed SQLite rows. No original PDF is retained after successful indexing.
 
@@ -45,15 +41,15 @@ flowchart LR
 | SQLite in one process | One command, durable queue and transactional replacement without extra services | Single host and one writer; use Postgres plus a proper worker queue for multi-instance scale |
 | Local BM25 + Groq generation | Only one API key; deterministic retrieval and small provider payload | Keyword mismatch and paraphrases can miss relevant text; evaluate semantic retrieval next |
 | Page-aware text extraction | Citations remain inspectable; table rows usually survive | Reading order can break on multi-column, merged-cell or image-based PDFs; no OCR |
-| Fail closed on missing citations | Unsupported answers are worse than no answer | A model can still attach a valid ID to an unsupported claim; citations are evidence pointers, not proof |
-| Redact cited answers on source change | Preserve conversations while removing stale answer text and excerpts | Answers without citations remain unchanged, so a future version should track source dependencies for every answer |
+| Exact excerpt answers | Avoid unsupported paraphrases and calculations | Extracted text may still misrepresent a table, and a matching quote may be irrelevant to the question |
+| Track answer source versions | Remove dependent answers when a source changes | Ambiguous older uncited answers in linked chats are conservatively redacted |
 
 ## Threats and product risks
 
 - **Private data:** User ownership checks are server-side for uploads, replacement, deletion and chat. Secrets are in `.env`, ignored by Git. The Groq provider receives the question and retrieved excerpts. Inform users of this before uploading sensitive material; real deployment needs a provider agreement, encryption at rest, retention policy, backup deletion policy and audits. Deleted rows are removed from the local database, but copies in OS snapshots or provider logs are outside this app's control.
 - **Prompt injection:** PDF text is wrapped as untrusted excerpts and the model has no tools or network actions. It cannot execute document instructions through this app, but it can still be manipulated into an incorrect answer. Citation IDs are validated server-side.
-- **Accuracy:** PDF extraction can scramble tables, retrieval can miss a paraphrase, and a valid citation does not verify entailment. The UI warns users to check the excerpt; high-stakes decisions require stronger evaluation, direct PDF viewing and human review.
-- **Availability and abuse:** File size, page count, document count, chat rate and auth rate are bounded. The processing loop is one worker, with no per-user compute quota, OCR, malware scanner, email verification or password reset. A public deployment needs these safeguards and monitoring.
+- **Accuracy:** PDF extraction can scramble tables, retrieval can miss a paraphrase, and an exact quote can still be irrelevant. The original PDF is discarded after indexing, so the app cannot show its source page. High-stakes decisions require stronger evaluation and human review against the original file.
+- **Availability and abuse:** File size, page count, documents per chat (20), chat rate and auth rate are bounded. The account-wide library has no document count quota, and the processing loop is one worker, with no per-user storage or compute quota, OCR, malware scanner, email verification or password reset. A public deployment needs these safeguards and monitoring.
 
 ## API and verification
 

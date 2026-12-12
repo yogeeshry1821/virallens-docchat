@@ -75,6 +75,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS chat_documents (
   document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
   PRIMARY KEY (chat_id,document_id)
 );`);
+db.exec(`CREATE TABLE IF NOT EXISTS message_sources (
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  version_id TEXT NOT NULL,
+  PRIMARY KEY (message_id,version_id)
+); CREATE INDEX IF NOT EXISTS idx_message_sources_version ON message_sources(version_id);`);
 const version = db.prepare('PRAGMA user_version').get() as { user_version: number };
 if (version.user_version < 1) {
   // Preserve the old shared-library behavior for conversations that predate chat attachments.
@@ -93,12 +98,19 @@ export function purgeChat(userId: string, documentId: string): void {
   // Keep the conversation, but remove answers and excerpts tied to the changed source.
   const sourceIds = new Set((db.prepare(`SELECT c.id FROM chunks c JOIN versions v ON v.id=c.version_id
     WHERE v.document_id=?`).all(documentId) as { id: string }[]).map(row => row.id));
+  const versionIds = new Set((db.prepare('SELECT id FROM versions WHERE document_id=?').all(documentId) as { id: string }[]).map(row => row.id));
   const messages = db.prepare(`SELECT m.id,m.citations FROM messages m JOIN chat_documents cd ON cd.chat_id=m.chat_id
     WHERE m.user_id=? AND cd.document_id=? AND m.role='assistant'`).all(userId, documentId) as { id: string; citations: string }[];
   const redact = db.prepare("UPDATE messages SET body='This answer was removed because its source document changed or was deleted.',citations='[]' WHERE id=?");
   for (const message of messages) {
     const citations = JSON.parse(message.citations) as { chunkId: string }[];
-    if (citations.some(citation => sourceIds.has(citation.chunkId))) redact.run(message.id);
+    const dependencies = db.prepare('SELECT version_id FROM message_sources WHERE message_id=?').all(message.id) as { version_id: string }[];
+    // Legacy messages have no dependency metadata; redact ambiguous uncited answers in linked chats.
+    if (citations.some(citation => sourceIds.has(citation.chunkId)) || dependencies.some(row => versionIds.has(row.version_id)) ||
+        (citations.length === 0 && dependencies.length === 0)) {
+      redact.run(message.id);
+      db.prepare('DELETE FROM message_sources WHERE message_id=?').run(message.id);
+    }
   }
 }
 

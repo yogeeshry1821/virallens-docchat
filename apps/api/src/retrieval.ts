@@ -15,6 +15,16 @@ export function isExperienceQuestion(question: string): boolean {
   return /(?:how (?:many|much|long).*experience|years? of experience|experience of \d|\d+(?:\.\d+)? years?)/i.test(question);
 }
 
+export function isDocumentQuestion(question: string): boolean {
+  return /\b(?:pdfs?|documents?|files?|attachments?|uploaded|sources?|citations?|contracts?|agreements?|polic(?:y|ies)|manuals?|reports?|invoices?|resumes?)\b/i.test(question)
+    || /\b(?:according to|in the|from the)\s+.{0,60}\b(?:plan|schedule|terms)\b/i.test(question);
+}
+
+export function documentQueryTerms(question: string): string[] {
+  return [...new Set(terms(question).filter(term => term.length >= 4))]
+    .sort((a, b) => b.length - a.length).slice(0, 6);
+}
+
 function representativeChunks(chunks: SearchChunk[], limit: number): SearchChunk[] {
   const groups = new Map<string, SearchChunk[]>();
   for (const chunk of chunks) groups.set(chunk.version_id, [...(groups.get(chunk.version_id) || []), chunk]);
@@ -30,7 +40,7 @@ function representativeChunks(chunks: SearchChunk[], limit: number): SearchChunk
   return result;
 }
 
-// BM25 over the user's active chunks only. Bounded corpus: 20 PDFs * 10,000 chunks.
+// BM25 over active chunks linked to the chat (at most 20 PDFs * 10,000 chunks).
 export function retrieve(question: string, chunks: SearchChunk[], limit = 6): SearchChunk[] {
   if (isSummaryQuestion(question) || isExperienceQuestion(question)) return representativeChunks(chunks, limit);
   const query = [...new Set(terms(question))];
@@ -38,15 +48,20 @@ export function retrieve(question: string, chunks: SearchChunk[], limit = 6): Se
   const tokenized = chunks.map(chunk => terms(chunk.text));
   const avgLength = tokenized.reduce((sum, doc) => sum + doc.length, 0) / chunks.length || 1;
   const df = new Map(query.map(term => [term, tokenized.filter(doc => doc.includes(term)).length]));
-  return chunks.map((chunk, index) => {
+  const ranked = chunks.map((chunk, index) => {
     const tokens = tokenized[index];
     let score = 0;
+    let matches = 0;
     for (const term of query) {
       const tf = tokens.filter(token => token === term).length;
       if (!tf) continue;
+      matches++;
       const idf = Math.log(1 + (chunks.length - (df.get(term) || 0) + 0.5) / ((df.get(term) || 0) + 0.5));
       score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * tokens.length / avgLength));
     }
-    return { chunk, score };
-  }).filter(item => item.score > 0).sort((a, b) => b.score - a.score).slice(0, limit).map(item => item.chunk);
+    return { chunk, score, matches };
+  }).filter(item => item.score > 0);
+  const bestCoverage = ranked.reduce((best, item) => Math.max(best, item.matches), 0);
+  return ranked.filter(item => item.matches === bestCoverage)
+    .sort((a, b) => b.score - a.score).slice(0, limit).map(item => item.chunk);
 }
