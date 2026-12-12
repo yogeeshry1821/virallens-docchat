@@ -17,6 +17,7 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '32kb' }), cookieParser());
 const secret = process.env.SESSION_SECRET;
 if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters');
+const SESSION_IDLE_MS = 60 * 60_000;
 const publicOrigin = process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL || 'http://localhost:3000';
 
 // Same-site cookies and strict Origin checks protect mutations through browser sessions.
@@ -40,13 +41,18 @@ function auth(req: Request, res: Response, next: NextFunction): void {
     const payload = jwt.verify(token, secret!, { algorithms: ['HS256'] });
     if (typeof payload !== 'object' || typeof payload.sub !== 'string') throw new Error('invalid session');
     (req as UserRequest).userId = payload.sub;
+    // Only requests tied to user interaction extend the idle timeout.
+    if (req.get('x-session-activity') === '1') session(res, payload.sub);
     next();
-  } catch { res.status(401).json({ error: 'Please sign in' }); }
+  } catch {
+    res.clearCookie('session', { path: '/' });
+    res.status(401).json({ error: 'Please sign in' });
+  }
 }
 
 function session(res: Response, userId: string): void {
-  res.cookie('session', jwt.sign({}, secret!, { subject: userId, expiresIn: '7d', algorithm: 'HS256' }), {
-    httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: 7 * 86400_000
+  res.cookie('session', jwt.sign({}, secret!, { subject: userId, expiresIn: '1h', algorithm: 'HS256' }), {
+    httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: SESSION_IDLE_MS
   });
 }
 
@@ -87,6 +93,8 @@ app.get('/api/auth/me', auth, (req, res) => {
   if (!user) { res.status(401).json({ error: 'Please sign in' }); return; }
   res.json(user);
 });
+
+app.post('/api/auth/activity', auth, (_req, res) => { res.json({ ok: true }); });
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
 const CHUNK_SIZE = 1 * 1024 * 1024;

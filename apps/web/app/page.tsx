@@ -8,10 +8,16 @@ type Doc = { id: string; name: string; created_at: string; status: 'queued' | 'p
 type Message = { id: string; role: 'user' | 'assistant'; body: string; citations: Citation[]; attachment_name?: string | null };
 type Chat = { id: string; title: string; created_at: string; updated_at: string };
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api${path}`, { credentials: 'same-origin', ...init });
+async function api<T>(path: string, init?: RequestInit, activity = true): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (activity && !path.startsWith('/auth/')) headers.set('x-session-activity', '1');
+  if (path === '/auth/activity') headers.set('x-session-activity', '1');
+  const response = await fetch(`/api${path}`, { credentials: 'same-origin', ...init, headers });
   const data = await response.json().catch(() => ({}));
-  if (response.status === 401 && typeof window !== 'undefined') window.dispatchEvent(new Event('auth-expired'));
+  if (response.status === 401 && path !== '/auth/login' && path !== '/auth/signup') {
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('auth-expired'));
+    throw new Error('');
+  }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data as T;
 }
@@ -45,14 +51,14 @@ export default function Home() {
   const replaceId = useRef<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
-  const refresh = useCallback(async () => {
-    const [newDocs, newChats] = await Promise.all([api<Doc[]>('/documents'), api<Chat[]>('/chats')]);
+  const refresh = useCallback(async (activity = true) => {
+    const [newDocs, newChats] = await Promise.all([api<Doc[]>('/documents', undefined, activity), api<Chat[]>('/chats', undefined, activity)]);
     setDocs(newDocs); setChats(newChats);
     const selected = newChatRef.current ? null : newChats.find(chat => chat.id === activeChatRef.current)?.id || newChats[0]?.id || null;
     activeChatRef.current = selected; setActiveChatId(selected);
     const [nextMessages, linkedDocs] = selected ? await Promise.all([
-      api<Message[]>(`/chats/${selected}/messages`),
-      api<{ id: string }[]>(`/chats/${selected}/documents`)
+      api<Message[]>(`/chats/${selected}/messages`, undefined, activity),
+      api<{ id: string }[]>(`/chats/${selected}/documents`, undefined, activity)
     ]) : [[], []];
     if (activeChatRef.current === selected && !newChatRef.current) { setMessages(nextMessages); setChatDocumentIds(linkedDocs.map(doc => doc.id)); }
     if (!selected) setChatDocumentIds([]);
@@ -91,14 +97,14 @@ export default function Home() {
   }
 
   useEffect(() => {
-    api<{ email: string }>('/auth/me').then(async current => { setUser(current); await refresh(); })
+    api<{ email: string }>('/auth/me', undefined, false).then(async current => { setUser(current); await refresh(false); })
       .catch(() => {}).finally(() => setLoading(false));
   }, [refresh]);
 
   useEffect(() => {
     const expire = () => {
       setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]);
-      setStagedFile(null); setAttachedFile(null); setQuestion(''); setBusy(false); setError('Your session expired. Please sign in again.');
+      setStagedFile(null); setAttachedFile(null); setQuestion(''); setBusy(false); setError(''); setAuthMode('login');
       activeChatRef.current = null; setActiveChatId(null);
     };
     window.addEventListener('auth-expired', expire);
@@ -107,9 +113,31 @@ export default function Home() {
 
   useEffect(() => {
     if (!user || !docs.some(d => d.processing)) return;
-    const timer = setInterval(() => { void refresh().catch(() => {}); }, 2500);
+    const timer = setInterval(() => { void refresh(false).catch(() => {}); }, 2500);
     return () => clearInterval(timer);
   }, [user, docs, refresh]);
+
+  useEffect(() => {
+    if (!user) return;
+    let lastActivity = 0;
+    const recordActivity = () => {
+      const now = Date.now();
+      if (now - lastActivity < 60_000) return;
+      lastActivity = now;
+      void api('/auth/activity', { method: 'POST' }).catch(() => {});
+    };
+    const checkSession = () => { void api('/auth/me', undefined, false).catch(() => {}); };
+    window.addEventListener('pointerdown', recordActivity);
+    window.addEventListener('keydown', recordActivity);
+    window.addEventListener('scroll', recordActivity);
+    const timer = setInterval(checkSession, 30_000);
+    return () => {
+      window.removeEventListener('pointerdown', recordActivity);
+      window.removeEventListener('keydown', recordActivity);
+      window.removeEventListener('scroll', recordActivity);
+      clearInterval(timer);
+    };
+  }, [user]);
 
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, busy]);
 
@@ -190,7 +218,7 @@ export default function Home() {
         setUploadProgress(100);
         let ready = false;
         for (let attempt = 0; attempt < 90; attempt++) {
-          const currentDocs = await api<Doc[]>('/documents');
+          const currentDocs = await api<Doc[]>('/documents', undefined, false);
           setDocs(currentDocs);
           const current = currentDocs.find(doc => doc.id === uploaded.id);
           if (current?.status === 'failed') throw new Error(current.last_error || current.error || 'PDF processing failed');

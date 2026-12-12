@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
+import jwt from 'jsonwebtoken';
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -75,6 +76,21 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     }
     const alice = await signup('alice@example.com');
     const bob = await signup('bob@example.com');
+    const secret = 'testing-only-secret-longer-than-thirty-two';
+    const userId = (jwt.decode(alice.slice('session='.length)) as jwt.JwtPayload).sub!;
+    const agingToken = jwt.sign({ iat: Math.floor(Date.now() / 1000) - 3500 }, secret, { subject: userId, expiresIn: '1h' });
+    const agingCookie = `session=${agingToken}`;
+    const passive = await request('/auth/me', agingCookie);
+    assert.equal(passive.result.status, 200);
+    assert.equal(passive.result.headers.get('set-cookie'), null);
+    const active = await request('/auth/activity', agingCookie, 'POST', undefined, { 'x-session-activity': '1' });
+    assert.equal(active.result.status, 200);
+    const renewed = active.result.headers.get('set-cookie')!.split(';')[0].slice('session='.length);
+    assert.ok((jwt.decode(renewed) as jwt.JwtPayload).exp! > (jwt.decode(agingToken) as jwt.JwtPayload).exp!);
+    const expiredToken = jwt.sign({ iat: Math.floor(Date.now() / 1000) - 3700 }, secret, { subject: userId, expiresIn: '1h' });
+    const expired = await request('/auth/me', `session=${expiredToken}`);
+    assert.equal(expired.result.status, 401);
+    assert.match(expired.result.headers.get('set-cookie') || '', /session=;/);
     const firstChat = (await request('/chats', alice, 'POST')).data.id as string;
     const secondChat = (await request('/chats', alice, 'POST')).data.id as string;
     assert.equal((await request(`/chats/${firstChat}/messages`, bob)).result.status, 404);
