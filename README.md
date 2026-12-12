@@ -29,12 +29,14 @@ flowchart LR
 ```
 
 1. Express authenticates using bcrypt password hashes and a signed, HttpOnly, SameSite session cookie. Document, chat and message queries always include the authenticated user's ID. Users can start, switch and delete separate chats; existing messages are migrated into a previous conversation on upgrade.
-2. A PDF is staged in the composer and uploaded only when Send is pressed. Uploads use resumable 1 MiB chunks and currently support files up to 25 MiB while the single-process ingestion path is memory-bound. Processing reads PDF.js text items page by page, groups approximate rows, and creates overlapping chunks (up to 1,000 pages / 10,000 chunks). These processing limits are independent of upload size. The original PDF is kept in a queued database row only until processing completes, then removed. An unreadable or scanned PDF fails explicitly.
+2. A PDF is staged in the composer and uploaded only when Send is pressed. Uploads use resumable 1 MiB chunks and support files up to 25 MiB. Processing reads PDF.js text items page by page, groups approximate rows, and creates overlapping chunks (up to 1,000 pages / 10,000 chunks). These processing limits are independent of upload size. The original PDF is kept in a queued database row only until processing completes, then removed. An unreadable or scanned PDF fails explicitly.
 3. Selecting a PDF stages it in the composer. Send uploads and processes it, then links it to the current chat. PDFs are related automatically when their extracted text overlaps and they share either a versioned filename family or a contract, agreement, or policy ID in the text. Among related PDFs, the most recently uploaded one that answers a particular fact wins, even if its filename has a lower version number; older unrelated facts remain available. Reuploading an identical PDF is still a new update event. Other PDFs remain independent. The relationship can be corrected from the chat's document list. The separate Replace action still replaces an entire PDF. Document questions search active PDFs linked to the chat by default. Use in chat narrows a question to one PDF. For a single-fact question, the API asks each relevant PDF separately for an exact quote, validates every quote, and applies the relationship; independent differing answers are shown together with citations and no claimed current value. Broader questions use a combined evidence request. If retrieval or quote validation fails, the answer fails closed.
 4. A replacement stages a new version while the old one remains active. One SQLite transaction inserts its chunks, switches the active pointer, removes the previous version, and redacts answers that cited the old source. If processing fails, the old version stays active and the error appears in the document list. The queue is persisted in SQLite and resumed on API startup.
 5. Deleting a document cascades through versions, queued upload bytes and chunks, while keeping chats and redacting answers that cited it. `secure_delete` is enabled for removed SQLite rows. No original PDF is retained after successful indexing.
 
 ## Decisions and trade-offs
+
+This first version ships account-based chat, chat-scoped PDF sources, page citations, explicit abstention, resumable uploads, and safe replacement and deletion. I chose these because an unfamiliar document must remain isolated, its answer must be inspectable, and a failed update must not silently remove the previous source.
 
 | Decision | Why | Limit |
 | --- | --- | --- |
@@ -45,6 +47,13 @@ flowchart LR
 | Page-aware text extraction | Citations remain inspectable; table rows usually survive | Reading order can break on multi-column, merged-cell or image-based PDFs; no OCR |
 | Exact excerpt answers | Avoid unsupported paraphrases and calculations | Extracted text may still misrepresent a table, and a matching quote may be irrelevant to the question |
 | Track answer source versions | Remove dependent answers when a source changes | Ambiguous older uncited answers in linked chats are conservatively redacted |
+
+### Deliberately left out
+
+- **OCR for scanned PDFs:** It needs another processing dependency and a way to inspect recognition quality. This version fails clearly when no selectable text is found.
+- **Semantic search:** Local BM25 keeps the system runnable with one provider key, but can miss paraphrases. I would add it after measuring misses on varied documents.
+- **Multi-host deployment:** SQLite and the in-process queue make local review simple. More instances require a shared database, durable worker coordination, and operational monitoring.
+- **Public account recovery and abuse controls:** Email verification, password reset, per-user storage quotas, and malware scanning need a delivery and operations setup. This version is suitable for controlled evaluation, not an open public launch.
 
 ## Threats and product risks
 
