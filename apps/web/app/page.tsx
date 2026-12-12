@@ -1,13 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowRight, BookOpenText, Check, ChevronDown, CircleAlert, FileText, LoaderCircle, LogOut, Menu, MessageSquare, Plus, RefreshCw, Send, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowRight, BookOpenText, Check, ChevronDown, CircleAlert, FileText, LoaderCircle, LogOut, Menu, MessageSquare, Plus, Send, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react';
 
 type Citation = { chunkId: string; document: string; page: number; excerpt: string };
 type Doc = { id: string; name: string; created_at: string; status: 'queued' | 'processing' | 'ready' | 'failed' | null; error: string | null; last_error: string | null; page_count: number | null; ready: number; processing: number };
 type Message = { id: string; role: 'user' | 'assistant'; body: string; citations: Citation[]; attachment_name?: string | null };
 type Chat = { id: string; title: string; created_at: string; updated_at: string };
-type ChatDocument = { id: string; name: string; supplementToDocumentId: string | null };
+type ChatDocument = { id: string; name: string; supplementToDocumentId: string | null; supplementOptions: { id: string; name: string }[] };
 
 async function api<T>(path: string, init?: RequestInit, activity = true): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -323,14 +323,7 @@ export default function Home() {
             <div className="flex items-center gap-2 text-sm"><FileText size={15} className="shrink-0 text-[#666]" /><span className="min-w-0 flex-1 truncate" title={doc.name}>{doc.name}</span></div>
             <div className="mt-1 pl-6 text-xs text-[#777]">{doc.processing ? 'Processing…' : doc.status === 'failed' ? 'Failed' : doc.ready ? `${doc.page_count} pages ready` : 'Waiting'}</div>
             {doc.last_error && <p className="mt-1 pl-6 text-xs text-red-600">{doc.last_error}</p>}
-            {chatDocumentIds.length > 1 && <label className="mt-1 flex items-center gap-1 pl-6 text-xs text-[#777]">Updates
-              <select aria-label={`Relationship for ${doc.name}`} value={chatDocuments.find(link => link.id === doc.id)?.supplementToDocumentId || ''}
-                onChange={event => void updateSupplement(doc.id, event.target.value || null)} disabled={busy} className="min-w-0 flex-1 rounded border border-[#ddd] bg-white px-1 py-0.5 disabled:opacity-50">
-                <option value="">Independent PDF</option>
-                {chatDocuments.filter(link => link.id !== doc.id).map(link => <option key={link.id} value={link.id}>{link.name}</option>)}
-              </select>
-            </label>}
-            <div className="mt-1 flex justify-end gap-3 text-xs text-[#777]"><button disabled={!doc.ready || !!doc.processing || busy} aria-pressed={focusedDocumentId === doc.id} onClick={() => { setStagedFile(null); replaceId.current = null; setAttachedFile(null); setFocusedDocumentId(focusedDocumentId === doc.id ? null : doc.id); }} className="hover:text-[#222] disabled:opacity-40">{focusedDocumentId === doc.id ? 'Search all' : 'Use in chat'}</button><button disabled={!!doc.processing || busy} onClick={() => chooseFile(doc.id)} title="Replace this PDF with a new version" aria-label={`Replace ${doc.name}`} className="flex items-center gap-1 hover:text-[#222] disabled:opacity-40"><RefreshCw size={13} /> Replace</button><button onClick={() => void remove(doc)} title="Delete PDF" className="hover:text-red-600"><Trash2 size={13} /></button></div>
+            <div className="mt-1 flex justify-end gap-3 text-xs text-[#777]"><button onClick={() => void remove(doc)} title="Delete PDF" className="hover:text-red-600"><Trash2 size={13} /></button></div>
           </div>)}</div>
         </div>
         <div className="border-t border-[#e9e9e9] p-3"><div className="flex items-center gap-3 rounded-lg p-2"><div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#555] text-sm font-semibold text-white">{user.email[0].toUpperCase()}</div><div className="min-w-0 flex-1 truncate text-xs">{user.email}</div><button title="Sign out" aria-label="Sign out" onClick={() => void logout()} className="text-[#666] hover:text-black"><LogOut size={17} /></button></div></div>

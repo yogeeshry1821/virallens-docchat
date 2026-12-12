@@ -387,7 +387,7 @@ app.post('/api/chat', auth, chatLimit, async (req, res) => {
     chunks, singleFact ? 20 : 8, !singleFact);
   const evidence = selectedChunks.map(chunk => ({ id: chunk.id, name: chunk.name, page: chunk.page, text: chunk.text,
     documentId: chunk.document_id!, supplementToId: chunk.supplement_to_id || null, createdAt: chunk.created_at! }));
-  const asksAboutDocuments = isDocumentQuestion(parsed.data.question) || isSummaryQuestion(parsed.data.question) ||
+  const asksAboutDocuments = !!chunks.length || isDocumentQuestion(parsed.data.question) || isSummaryQuestion(parsed.data.question) ||
     (!chunks.length && matchesLibrary(parsed.data.question, userId)) ||
     (!chunks.length && /^\s*(?:and|what about|how about|does it|is it|when does it)\b/i.test(parsed.data.question) &&
       history.at(-1)?.body.startsWith('No PDF is attached to this chat.'));
