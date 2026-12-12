@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { db, transaction, purgeChat, checkpoint } from './db.js';
 import { schedule } from './jobs.js';
 import { answer, generalAnswer } from './ai.js';
-import { retrieve, isSummaryQuestion, isExperienceQuestion, type SearchChunk } from './retrieval.js';
+import { retrieve, isSummaryQuestion, isExperienceQuestion, isDocumentQuestion, documentQueryTerms, type SearchChunk } from './retrieval.js';
 
 const app = express();
 app.disable('x-powered-by');
@@ -30,7 +30,7 @@ app.use('/api', (req, res, next) => {
 });
 
 const authLimit = rateLimit({ windowMs: 15 * 60_000, limit: 15, standardHeaders: 'draft-8', legacyHeaders: false });
-const chatLimit = rateLimit({ windowMs: 60_000, limit: 12, standardHeaders: 'draft-8', legacyHeaders: false });
+const chatLimit = rateLimit({ windowMs: 60_000, limit: Number(process.env.CHAT_RATE_LIMIT || 12), standardHeaders: 'draft-8', legacyHeaders: false });
 const credentials = z.object({ email: z.email().max(254).transform(s => s.toLowerCase().trim()), password: z.string().min(10).max(128) });
 type UserRequest = Request & { userId: string };
 
@@ -98,7 +98,8 @@ app.post('/api/auth/activity', auth, (_req, res) => { res.json({ ok: true }); })
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
 const CHUNK_SIZE = 1 * 1024 * 1024;
-const MAX_FILE_SIZE = 500 * 1024 * 1024;
+const MAX_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_CHAT_DOCUMENTS = 20;
 const chunkUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: CHUNK_SIZE, files: 1 } });
 type DocumentRow = { id: string; name: string; active_version_id: string | null; pending_version_id: string | null };
 function document(id: string, userId: string): DocumentRow | undefined {
@@ -112,17 +113,16 @@ function validPdf(req: Request, res: Response): boolean {
 }
 
 app.post('/api/uploads', auth, (req, res) => {
-  const parsed = z.object({ fileName: z.string().trim().min(1).max(150), fileSize: z.number().int().positive().max(MAX_FILE_SIZE), totalChunks: z.number().int().positive().max(500), replacingDocumentId: z.string().uuid().optional() }).safeParse(req.body);
-  if (!parsed.success || !parsed.data.fileName.toLowerCase().endsWith('.pdf')) { res.status(400).json({ error: 'Choose a PDF file up to 500 MB' }); return; }
+  const parsed = z.object({ fileName: z.string().trim().min(1).max(150), fileSize: z.number().int().positive().max(MAX_FILE_SIZE), totalChunks: z.number().int().positive().max(MAX_FILE_SIZE / CHUNK_SIZE), replacingDocumentId: z.string().uuid().optional() }).safeParse(req.body);
+  if (!parsed.success || !parsed.data.fileName.toLowerCase().endsWith('.pdf')) { res.status(400).json({ error: 'Choose a PDF file up to 25 MiB' }); return; }
   if (parsed.data.totalChunks !== Math.ceil(parsed.data.fileSize / CHUNK_SIZE)) { res.status(400).json({ error: 'Invalid upload chunk count' }); return; }
   const userId = (req as UserRequest).userId;
+  const open = db.prepare("SELECT COUNT(*) AS count FROM upload_sessions WHERE user_id=? AND status='uploading' AND expires_at>?").get(userId, new Date().toISOString()) as { count: number };
+  if (open.count >= 2) { res.status(429).json({ error: 'Finish or cancel an existing upload first' }); return; }
   if (parsed.data.replacingDocumentId) {
     const doc = document(parsed.data.replacingDocumentId, userId);
     if (!doc) { res.status(404).json({ error: 'Document not found' }); return; }
     if (doc.pending_version_id) { res.status(409).json({ error: 'Document is already processing' }); return; }
-  } else {
-    const count = db.prepare('SELECT COUNT(*) AS count FROM documents WHERE user_id=?').get(userId) as { count: number };
-    if (count.count >= 20) { res.status(400).json({ error: 'Limit of 20 documents reached' }); return; }
   }
   const id = randomUUID(), now = new Date(), expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
   db.prepare(`INSERT INTO upload_sessions (id,user_id,file_name,file_size,total_chunks,chunk_size,replacing_document_id,status,created_at,expires_at)
@@ -139,10 +139,13 @@ app.get('/api/uploads/:id/status', auth, (req, res) => {
 
 app.put('/api/uploads/:id/chunks/:index', auth, chunkUpload.single('chunk'), (req, res) => {
   const index = Number(req.params.index), userId = (req as unknown as UserRequest).userId;
-  const session = db.prepare('SELECT id,total_chunks,expires_at,status FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), userId) as { id: string; total_chunks: number; expires_at: string; status: string } | undefined;
+  const session = db.prepare('SELECT id,file_size,total_chunks,expires_at,status FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), userId) as { id: string; file_size: number; total_chunks: number; expires_at: string; status: string } | undefined;
   if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
+  if (session.file_size > MAX_FILE_SIZE) { res.status(413).json({ error: 'This upload exceeds the current 25 MiB limit' }); return; }
   if (session.status !== 'uploading' || new Date(session.expires_at) < new Date()) { res.status(409).json({ error: 'Upload session expired or is no longer active' }); return; }
   if (!Number.isInteger(index) || index < 0 || index >= session.total_chunks || !req.file) { res.status(400).json({ error: 'Invalid upload chunk' }); return; }
+  const expectedSize = index === session.total_chunks - 1 ? session.file_size - index * CHUNK_SIZE : CHUNK_SIZE;
+  if (req.file.size !== expectedSize) { res.status(400).json({ error: 'Upload chunk has the wrong size' }); return; }
   db.prepare(`INSERT INTO upload_chunks (upload_id,chunk_index,bytes,created_at) VALUES (?,?,?,?)
     ON CONFLICT(upload_id,chunk_index) DO UPDATE SET bytes=excluded.bytes,created_at=excluded.created_at`).run(session.id, index, req.file.buffer, new Date().toISOString());
   res.json({ ok: true, chunkIndex: index });
@@ -152,7 +155,13 @@ app.post('/api/uploads/:id/complete', auth, (req, res) => {
   const userId = (req as unknown as UserRequest).userId;
   const session = db.prepare('SELECT * FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), userId) as { id: string; file_name: string; file_size: number; total_chunks: number; replacing_document_id: string | null; status: string; expires_at: string } | undefined;
   if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
+  if (session.file_size > MAX_FILE_SIZE) { res.status(413).json({ error: 'This upload exceeds the current 25 MiB limit' }); return; }
   if (session.status !== 'uploading' || new Date(session.expires_at) < new Date()) { res.status(409).json({ error: 'Upload session expired or is no longer active' }); return; }
+  if (session.replacing_document_id) {
+    const target = document(session.replacing_document_id, userId);
+    if (!target) { res.status(404).json({ error: 'Document not found' }); return; }
+    if (target.pending_version_id) { res.status(409).json({ error: 'Document is already processing' }); return; }
+  }
   const chunks = db.prepare('SELECT chunk_index,bytes FROM upload_chunks WHERE upload_id=? ORDER BY chunk_index').all(session.id) as { chunk_index: number; bytes: Uint8Array }[];
   if (chunks.length !== session.total_chunks || chunks.some((chunk, i) => chunk.chunk_index !== i)) { res.status(409).json({ error: 'Some upload chunks are missing' }); return; }
   const bytes = Buffer.concat(chunks.map(chunk => Buffer.from(chunk.bytes)));
@@ -160,7 +169,8 @@ app.post('/api/uploads/:id/complete', auth, (req, res) => {
   const versionId = randomUUID(), documentId = session.replacing_document_id || randomUUID(), now = new Date().toISOString();
   transaction(() => {
     if (session.replacing_document_id) {
-      db.prepare('UPDATE documents SET pending_version_id=? WHERE id=? AND user_id=?').run(versionId, documentId, userId);
+      const updated = db.prepare('UPDATE documents SET pending_version_id=? WHERE id=? AND user_id=? AND pending_version_id IS NULL').run(versionId, documentId, userId);
+      if (!updated.changes) throw new Error('Document is already processing');
     } else {
       db.prepare('INSERT INTO documents (id,user_id,name,pending_version_id,created_at) VALUES (?,?,?,?,?)').run(documentId, userId, session.file_name, versionId, now);
     }
@@ -193,8 +203,6 @@ app.get('/api/documents', auth, (req, res) => {
 app.post('/api/documents', auth, upload.single('file'), (req, res) => {
   if (!validPdf(req, res)) return;
   const userId = (req as UserRequest).userId;
-  const count = db.prepare('SELECT COUNT(*) AS count FROM documents WHERE user_id=?').get(userId) as { count: number };
-  if (count.count >= 20) { res.status(400).json({ error: 'Limit of 20 documents reached' }); return; }
   const id = randomUUID(), versionId = randomUUID();
   const name = req.file!.originalname.replace(/[\\/\x00-\x1f]/g, '').slice(0, 150);
   transaction(() => {
@@ -232,6 +240,22 @@ app.delete('/api/documents/:id', auth, (req, res) => {
 
 function ownedChat(id: string, userId: string): boolean {
   return !!db.prepare('SELECT 1 FROM chats WHERE id=? AND user_id=?').get(id, userId);
+}
+
+function chatHasRoomFor(chatId: string, documentId: string): boolean {
+  if (db.prepare('SELECT 1 FROM chat_documents WHERE chat_id=? AND document_id=?').get(chatId, documentId)) return true;
+  const row = db.prepare('SELECT COUNT(*) AS count FROM chat_documents WHERE chat_id=?').get(chatId) as { count: number };
+  return row.count < MAX_CHAT_DOCUMENTS;
+}
+
+function matchesLibrary(question: string, userId: string): boolean {
+  const terms = documentQueryTerms(question);
+  if (terms.length < 2) return false;
+  const pairs: [string, string][] = [];
+  for (let i = 0; i < terms.length; i++) for (let j = i + 1; j < terms.length; j++) pairs.push([terms[i], terms[j]]);
+  const conditions = pairs.map(() => '(instr(lower(c.text),?)>0 AND instr(lower(c.text),?)>0)').join(' OR ');
+  return !!db.prepare(`SELECT 1 FROM chunks c JOIN documents d ON d.active_version_id=c.version_id
+    WHERE d.user_id=? AND (${conditions}) LIMIT 1`).get(userId, ...pairs.flat());
 }
 
 app.get('/api/chats', auth, (req, res) => {
@@ -279,6 +303,7 @@ app.post('/api/chats/:id/documents', auth, (req, res) => {
   const doc = document(parsed.data.documentId, userId);
   if (!doc) { res.status(404).json({ error: 'Document not found' }); return; }
   if (!doc.active_version_id) { res.status(409).json({ error: 'Document is still processing' }); return; }
+  if (!chatHasRoomFor(chatId, doc.id)) { res.status(409).json({ error: 'This chat already has 20 PDFs. Start a new chat to use another.' }); return; }
   transaction(() => {
     db.prepare('INSERT OR IGNORE INTO chat_documents (chat_id,document_id) VALUES (?,?)').run(chatId, doc.id);
     const insert = db.prepare('INSERT INTO messages (id,user_id,chat_id,role,body,citations,attachment_name,created_at) VALUES (?,?,?,?,?,?,?,?)');
@@ -300,25 +325,38 @@ app.post('/api/chat', auth, chatLimit, async (req, res) => {
     const attached = document(parsed.data.documentId, userId);
     if (!attached) { res.status(404).json({ error: 'Document not found' }); return; }
     if (!attached.active_version_id) { res.status(409).json({ error: 'Document is still processing' }); return; }
+    if (!chatHasRoomFor(parsed.data.chatId, attached.id)) { res.status(409).json({ error: 'This chat already has 20 PDFs. Start a new chat to use another.' }); return; }
     db.prepare('INSERT OR IGNORE INTO chat_documents (chat_id,document_id) VALUES (?,?)').run(parsed.data.chatId, attached.id);
   }
   const chunks = db.prepare(`SELECT c.id,c.version_id,c.page,c.text,d.name FROM chunks c
     JOIN documents d ON d.active_version_id=c.version_id
     JOIN chat_documents cd ON cd.document_id=d.id
-    WHERE d.user_id=? AND cd.chat_id=? ORDER BY c.rowid`).all(userId, parsed.data.chatId) as SearchChunk[];
+    WHERE d.user_id=? AND cd.chat_id=? AND (? IS NULL OR d.id=?) ORDER BY c.rowid`)
+    .all(userId, parsed.data.chatId, parsed.data.documentId || null, parsed.data.documentId || null) as SearchChunk[];
   const history = (db.prepare('SELECT role,body FROM messages WHERE chat_id=? AND user_id=? ORDER BY rowid DESC LIMIT 6')
     .all(parsed.data.chatId, userId) as { role: string; body: string }[]).reverse();
   const lastQuestion = [...history].reverse().find(item => item.role === 'user')?.body || '';
+  const followUp = /^(?:and|what about|how about|but|actually|is it|does it|when does it)\b/i.test(parsed.data.question);
   const broadQuestion = isSummaryQuestion(parsed.data.question) || isExperienceQuestion(parsed.data.question)
     || (isExperienceQuestion(lastQuestion) && /\b(?:but|actually|incorrect|wrong|i can see|i think)\b/i.test(parsed.data.question));
-  const evidence = retrieve(broadQuestion ? 'summarize' : `${parsed.data.question} ${lastQuestion}`, chunks)
-    .map(chunk => ({ id: chunk.id, name: chunk.name, page: chunk.page, text: chunk.text }));
-  const reply = evidence.length ? await answer(parsed.data.question, evidence, history) :
-    { answer: await generalAnswer(parsed.data.question, history, chunks.length > 0), citations: [], supported: false };
+  const selectedChunks = retrieve(broadQuestion ? 'summarize' : followUp ? `${parsed.data.question} ${lastQuestion}` : parsed.data.question, chunks);
+  const evidence = selectedChunks.map(chunk => ({ id: chunk.id, name: chunk.name, page: chunk.page, text: chunk.text }));
+  const asksAboutDocuments = isDocumentQuestion(parsed.data.question) || isSummaryQuestion(parsed.data.question) ||
+    (!chunks.length && matchesLibrary(parsed.data.question, userId)) ||
+    (!chunks.length && /^\s*(?:and|what about|how about|does it|is it|when does it)\b/i.test(parsed.data.question) &&
+      history.at(-1)?.body.startsWith('No PDF is attached to this chat.'));
+  const ambiguousSources = !parsed.data.documentId && new Set(selectedChunks.map(chunk => chunk.version_id)).size > 1;
+  const reply = ambiguousSources ?
+    { answer: 'Multiple PDFs are attached to this chat. Select one with Use in chat before asking a source question.', citations: [], supported: false } :
+    evidence.length ? await answer(parsed.data.question, evidence, history) :
+    chunks.length ? { answer: "I couldn't verify that from the PDFs attached to this chat.", citations: [], supported: false } :
+    asksAboutDocuments ?
+      { answer: 'No PDF is attached to this chat. Attach the document here to ask about its contents.', citations: [], supported: false } :
+    { answer: await generalAnswer(parsed.data.question, history, false), citations: [], supported: false };
   // An upload/replacement/deletion may complete during the model request.
   const stillActive = db.prepare(`SELECT 1 FROM chunks c JOIN documents d ON d.active_version_id=c.version_id
-    WHERE c.id=? AND d.user_id=?`);
-  if (evidence.some(e => !stillActive.get(e.id, userId))) {
+    JOIN chat_documents cd ON cd.document_id=d.id WHERE c.id=? AND d.user_id=? AND cd.chat_id=?`);
+  if (evidence.some(e => !stillActive.get(e.id, userId, parsed.data.chatId))) {
     res.status(409).json({ error: 'Documents changed during your question. Please ask again.' }); return;
   }
   const citations = evidence.filter(e => reply.citations.includes(e.id)).map(e => ({
@@ -330,7 +368,11 @@ app.post('/api/chat', auth, chatLimit, async (req, res) => {
     const now = new Date().toISOString();
     const attachmentName = parsed.data.documentId ? document(parsed.data.documentId, userId)?.name || null : null;
     insert.run(randomUUID(), userId, parsed.data.chatId, 'user', parsed.data.question, '[]', attachmentName, now);
-    insert.run(randomUUID(), userId, parsed.data.chatId, 'assistant', reply.answer, JSON.stringify(citations), null, now);
+    const assistantId = randomUUID();
+    insert.run(assistantId, userId, parsed.data.chatId, 'assistant', reply.answer, JSON.stringify(citations), null, now);
+    for (const versionId of new Set(chunks.map(chunk => chunk.version_id))) {
+      db.prepare('INSERT INTO message_sources (message_id,version_id) VALUES (?,?)').run(assistantId, versionId);
+    }
     db.prepare("UPDATE chats SET title=CASE WHEN title='New chat' THEN ? ELSE title END,updated_at=? WHERE id=? AND user_id=?")
       .run(parsed.data.question.slice(0, 70), now, parsed.data.chatId, userId);
   });
@@ -345,4 +387,8 @@ const errors: ErrorRequestHandler = (error: unknown, _req, res, _next) => {
 app.use(errors);
 
 const port = Number(process.env.API_PORT || 4000);
-app.listen(port, () => { console.log(`API listening on http://localhost:${port}`); schedule(); });
+function cleanExpiredUploads(): void {
+  db.prepare("DELETE FROM upload_sessions WHERE expires_at<? AND status='uploading'").run(new Date().toISOString());
+}
+app.listen(port, () => { console.log(`API listening on http://localhost:${port}`); cleanExpiredUploads(); schedule(); });
+setInterval(cleanExpiredUploads, 60 * 60_000).unref();

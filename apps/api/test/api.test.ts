@@ -5,6 +5,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import jwt from 'jsonwebtoken';
 
@@ -32,9 +34,11 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     const payload = JSON.parse(body);
     const content = payload.messages?.[1]?.content as string;
     const id = content?.match(/chunkId=([\w-]+)/)?.[1];
+    const excerpts = content?.split('<excerpts>\n')[1] || '';
+    const quote = excerpts.match(/\n([^\n]*?(?:Cancellation notice|Renewal is automatic)[^\n]*)/)?.[1] || '';
     response.setHeader('content-type', 'application/json');
     response.end(JSON.stringify({ choices: [{ message: { content: payload.response_format
-      ? JSON.stringify({ answer: 'The answer is supported by the source.', citations: [id], supported: true })
+      ? JSON.stringify({ answer: quote, citations: [id], supported: true })
       : 'I cannot find support in the PDFs.' } }] }));
   });
   const mockPort = await freePort();
@@ -42,7 +46,7 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
   const apiPort = await freePort();
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
     cwd: resolve(import.meta.dirname, '..'),
-    env: { ...process.env, API_PORT: String(apiPort), DATABASE_PATH: join(directory, 'test.sqlite'), SESSION_SECRET: 'testing-only-secret-longer-than-thirty-two', GROQ_API_KEY: 'fake-test-key', GROQ_BASE_URL: `http://127.0.0.1:${mockPort}` },
+    env: { ...process.env, API_PORT: String(apiPort), CHAT_RATE_LIMIT: '100', DATABASE_PATH: join(directory, 'test.sqlite'), SESSION_SECRET: 'testing-only-secret-longer-than-thirty-two', GROQ_API_KEY: 'fake-test-key', GROQ_BASE_URL: `http://127.0.0.1:${mockPort}` },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let output = '';
@@ -77,8 +81,8 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     const alice = await signup('alice@example.com');
     const bob = await signup('bob@example.com');
     const secret = 'testing-only-secret-longer-than-thirty-two';
-    const userId = (jwt.decode(alice.slice('session='.length)) as jwt.JwtPayload).sub!;
-    const agingToken = jwt.sign({ iat: Math.floor(Date.now() / 1000) - 3500 }, secret, { subject: userId, expiresIn: '1h' });
+    const sessionUserId = (jwt.decode(alice.slice('session='.length)) as jwt.JwtPayload).sub!;
+    const agingToken = jwt.sign({ iat: Math.floor(Date.now() / 1000) - 3500 }, secret, { subject: sessionUserId, expiresIn: '1h' });
     const agingCookie = `session=${agingToken}`;
     const passive = await request('/auth/me', agingCookie);
     assert.equal(passive.result.status, 200);
@@ -87,10 +91,17 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     assert.equal(active.result.status, 200);
     const renewed = active.result.headers.get('set-cookie')!.split(';')[0].slice('session='.length);
     assert.ok((jwt.decode(renewed) as jwt.JwtPayload).exp! > (jwt.decode(agingToken) as jwt.JwtPayload).exp!);
-    const expiredToken = jwt.sign({ iat: Math.floor(Date.now() / 1000) - 3700 }, secret, { subject: userId, expiresIn: '1h' });
+    const expiredToken = jwt.sign({ iat: Math.floor(Date.now() / 1000) - 3700 }, secret, { subject: sessionUserId, expiresIn: '1h' });
     const expired = await request('/auth/me', `session=${expiredToken}`);
     assert.equal(expired.result.status, 401);
     assert.match(expired.result.headers.get('set-cookie') || '', /session=;/);
+    const sessionBody = (fileSize: number) => JSON.stringify({ fileName: 'boundary.pdf', fileSize, totalChunks: Math.ceil(fileSize / (1024 * 1024)) });
+    const maximum = await request('/uploads', alice, 'POST', sessionBody(25 * 1024 * 1024), { 'Content-Type': 'application/json' });
+    assert.equal(maximum.result.status, 201);
+    assert.equal((await request(`/uploads/${maximum.data.uploadId}`, alice, 'DELETE')).result.status, 200);
+    const oversized = await request('/uploads', alice, 'POST', sessionBody(25 * 1024 * 1024 + 1), { 'Content-Type': 'application/json' });
+    assert.equal(oversized.result.status, 400);
+    assert.match(oversized.data.error, /25 MiB/);
     const firstChat = (await request('/chats', alice, 'POST')).data.id as string;
     const secondChat = (await request('/chats', alice, 'POST')).data.id as string;
     assert.equal((await request(`/chats/${firstChat}/messages`, bob)).result.status, 404);
@@ -114,6 +125,13 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     assert.equal(summary.data.citations[0].document, 'policy.pdf');
     const isolated = await request('/chat', alice, 'POST', JSON.stringify({ question: 'summarize', chatId: secondChat }), { 'Content-Type': 'application/json' });
     assert.deepEqual(isolated.data.citations, []);
+    const namedPolicy = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice in the Northstar policy?', chatId: secondChat }), { 'Content-Type': 'application/json' });
+    assert.equal(namedPolicy.data.supported, false);
+    assert.match(namedPolicy.data.answer, /No PDF is attached/);
+    assert.deepEqual(namedPolicy.data.citations, []);
+    const implicitDocument = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: secondChat }), { 'Content-Type': 'application/json' });
+    assert.match(implicitDocument.data.answer, /No PDF is attached/);
+    assert.deepEqual(implicitDocument.data.citations, []);
     assert.equal((await request('/chat', bob, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat }), { 'Content-Type': 'application/json' })).result.status, 404);
     assert.equal((await upload(alice, 'Renewal is automatic every September.', `/documents/${doc.id}`, 'PUT')).result.status, 202);
     await ready(alice);
@@ -129,7 +147,7 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     const greeting = await request('/chat', alice, 'POST', JSON.stringify({ question: 'Hi', chatId: secondChat }), { 'Content-Type': 'application/json' });
     assert.equal(greeting.result.status, 200);
     assert.equal((await request(`/chats/${firstChat}/messages`, alice)).data.length, 8);
-    assert.equal((await request(`/chats/${secondChat}/messages`, alice)).data.length, 6);
+    assert.equal((await request(`/chats/${secondChat}/messages`, alice)).data.length, 10);
     assert.equal((await request(`/documents/${doc.id}`, alice, 'DELETE')).result.status, 200);
     assert.equal((await request('/documents', alice)).data.length, 0);
     const afterDeletion = (await request(`/chats/${firstChat}/messages`, alice)).data;
@@ -137,7 +155,49 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     assert.equal(afterDeletion[6].body, 'When is renewal automatic?');
     assert.match(afterDeletion[7].body, /source document changed or was deleted/);
     assert.deepEqual(afterDeletion[7].citations, []);
-    assert.equal((await request(`/chats/${secondChat}/messages`, alice)).data.length, 6);
+    assert.equal((await request(`/chats/${secondChat}/messages`, alice)).data.length, 10);
+    const tenUpload = await upload(alice, 'Cancellation notice is 10 days.');
+    assert.equal(tenUpload.result.status, 202);
+    const ten = await ready(alice);
+    const twentyUpload = await upload(alice, 'Cancellation notice is 20 days.');
+    assert.equal(twentyUpload.result.status, 202);
+    const twenty = await ready(alice);
+    for (const id of [ten.id, twenty.id]) {
+      const linked = await request(`/chats/${firstChat}/documents`, alice, 'POST', JSON.stringify({ documentId: id }), { 'Content-Type': 'application/json' });
+      assert.equal(linked.result.status, 201);
+    }
+    const ambiguous = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat }), { 'Content-Type': 'application/json' });
+    assert.match(ambiguous.data.answer, /Multiple PDFs/);
+    assert.deepEqual(ambiguous.data.citations, []);
+    const absent = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the archive key for section 35?', chatId: firstChat }), { 'Content-Type': 'application/json' });
+    assert.equal(absent.data.supported, false);
+    assert.doesNotMatch(absent.data.answer, /Multiple PDFs/);
+    assert.deepEqual(absent.data.citations, []);
+    const selectedTen = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat, documentId: ten.id }), { 'Content-Type': 'application/json' });
+    assert.match(selectedTen.data.answer, /10 days/);
+    assert.doesNotMatch(selectedTen.data.answer, /20 days/);
+    const selectedTwenty = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat, documentId: twenty.id }), { 'Content-Type': 'application/json' });
+    assert.match(selectedTwenty.data.answer, /20 days/);
+    assert.doesNotMatch(selectedTwenty.data.answer, /10 days/);
+    const userId = JSON.parse(Buffer.from(alice.split('.')[1], 'base64url').toString()).sub as string;
+    const directDb = new DatabaseSync(join(directory, 'test.sqlite'));
+    try {
+      const linkedCount = directDb.prepare('SELECT COUNT(*) AS count FROM chat_documents WHERE chat_id=?').get(firstChat) as { count: number };
+      for (let i = linkedCount.count; i < 20; i++) {
+        const documentId = randomUUID(), versionId = randomUUID();
+        directDb.prepare('INSERT INTO documents (id,user_id,name,active_version_id,created_at) VALUES (?,?,?,?,?)').run(documentId, userId, `limit-${i}.pdf`, versionId, new Date().toISOString());
+        directDb.prepare("INSERT INTO versions (id,document_id,status,created_at) VALUES (?,?,'ready',?)").run(versionId, documentId, new Date().toISOString());
+        directDb.prepare('INSERT INTO chat_documents (chat_id,document_id) VALUES (?,?)').run(firstChat, documentId);
+      }
+      const extraId = randomUUID(), extraVersion = randomUUID();
+      directDb.prepare('INSERT INTO documents (id,user_id,name,active_version_id,created_at) VALUES (?,?,?,?,?)').run(extraId, userId, 'twenty-first.pdf', extraVersion, new Date().toISOString());
+      directDb.prepare("INSERT INTO versions (id,document_id,status,created_at) VALUES (?,?,'ready',?)").run(extraVersion, extraId, new Date().toISOString());
+      const link = (chatId: string, documentId: string) => request(`/chats/${chatId}/documents`, alice, 'POST', JSON.stringify({ documentId }), { 'Content-Type': 'application/json' });
+      assert.equal((await link(firstChat, extraId)).result.status, 409);
+      assert.equal((await link(firstChat, ten.id)).result.status, 201);
+      assert.equal((await link(secondChat, extraId)).result.status, 201);
+      assert.equal((await request('/chat', alice, 'POST', JSON.stringify({ question: 'What does the new PDF say?', chatId: firstChat, documentId: extraId }), { 'Content-Type': 'application/json' })).result.status, 409);
+    } finally { directDb.close(); }
     assert.equal((await request(`/chats/${firstChat}`, bob, 'DELETE')).result.status, 404);
     assert.equal((await request(`/chats/${firstChat}`, alice, 'DELETE')).result.status, 200);
   } finally {

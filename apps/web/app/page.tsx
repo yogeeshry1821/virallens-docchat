@@ -23,7 +23,7 @@ async function api<T>(path: string, init?: RequestInit, activity = true): Promis
 }
 
 const starterQuestions = ['Summarize my documents', 'What can you help me with?', 'Help me write something'];
-const MAX_PDF_BYTES = 500 * 1024 * 1024;
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
 export default function Home() {
   const [user, setUser] = useState<{ email: string } | null>(null);
@@ -44,6 +44,7 @@ export default function Home() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [stagedFile, setStagedFile] = useState<File | null>(null);
   const [attachedFile, setAttachedFile] = useState<{ id: string | null; name: string } | null>(null);
+  const [focusedDocumentId, setFocusedDocumentId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState<string | null>(null);
@@ -67,7 +68,7 @@ export default function Home() {
   async function selectChat(id: string) {
     if (busy) return;
     newChatRef.current = false; activeChatRef.current = id; setActiveChatId(id);
-    setStagedFile(null); setAttachedFile(null); replaceId.current = null;
+    setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); replaceId.current = null;
     setSourceOpen(null); setMenuOpen(false); setError('');
     try {
       const [nextMessages, linkedDocs] = await Promise.all([
@@ -82,7 +83,7 @@ export default function Home() {
   function newChat() {
     if (busy) return;
     newChatRef.current = true; activeChatRef.current = null; setActiveChatId(null);
-    setStagedFile(null); setAttachedFile(null); replaceId.current = null;
+    setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); replaceId.current = null;
     setMessages([]); setChatDocumentIds([]); setQuestion(''); setSourceOpen(null); setMenuOpen(false); setError('');
   }
 
@@ -104,7 +105,7 @@ export default function Home() {
   useEffect(() => {
     const expire = () => {
       setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]);
-      setStagedFile(null); setAttachedFile(null); setQuestion(''); setBusy(false); setError(''); setAuthMode('login');
+      setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); setQuestion(''); setBusy(false); setError(''); setAuthMode('login');
       activeChatRef.current = null; setActiveChatId(null);
     };
     window.addEventListener('auth-expired', expire);
@@ -160,11 +161,11 @@ export default function Home() {
     }
     if (file.size > MAX_PDF_BYTES) {
       setStagedFile(null); setAttachedFile(null);
-      setError('This PDF is larger than 500 MB. Choose a smaller file.');
+      setError('This PDF is larger than 25 MiB. Choose a smaller file.');
       if (fileInput.current) fileInput.current.value = '';
       return;
     }
-    setError(''); setStagedFile(file); setAttachedFile({ id: null, name: file.name });
+    setError(''); setStagedFile(file); setAttachedFile({ id: null, name: file.name }); setFocusedDocumentId(null);
     setUploadProgress(0);
     if (fileInput.current) fileInput.current.value = '';
   }
@@ -176,17 +177,21 @@ export default function Home() {
   async function remove(doc: Doc) {
     if (!window.confirm(`Delete “${doc.name}” and its indexed content? This cannot be undone.`)) return;
     setError('');
-    try { await api(`/documents/${doc.id}`, { method: 'DELETE' }); if (attachedFile?.id === doc.id) setAttachedFile(null); await refresh(); }
+    try { await api(`/documents/${doc.id}`, { method: 'DELETE' }); if (attachedFile?.id === doc.id) setAttachedFile(null); if (focusedDocumentId === doc.id) setFocusedDocumentId(null); await refresh(); }
     catch (err) { setError((err as Error).message); }
   }
 
   async function ask(value = question) {
     const text = value.trim();
     if ((!text && !stagedFile) || busy) return;
+    if (activeChatRef.current && chatDocumentIds.length >= 20 &&
+        ((stagedFile && !replaceId.current) || (focusedDocumentId && !chatDocumentIds.includes(focusedDocumentId)))) {
+      setError('This chat already has 20 PDFs. Start a new chat to use another.'); return;
+    }
     setError(''); setBusy(true); setQuestion('');
     setMessages(previous => [...previous, { id: `temp-${Date.now()}`, role: 'user', body: text, citations: [], attachment_name: attachedFile?.name }]);
     try {
-      let sendDocumentId = attachedFile?.id || undefined;
+      let sendDocumentId = attachedFile?.id || focusedDocumentId || undefined;
       if (stagedFile) {
         setUploading(true);
         const replacing = replaceId.current;
@@ -213,7 +218,8 @@ export default function Home() {
         const uploaded = await api<{ id: string }>(`/uploads/${upload.uploadId}/complete`, { method: 'POST' });
         sendDocumentId = uploaded.id;
         setStagedFile(null); replaceId.current = null;
-        setAttachedFile({ id: uploaded.id, name: stagedFile.name });
+        setAttachedFile(null);
+        setFocusedDocumentId(uploaded.id);
         setUploading(false);
         setUploadProgress(100);
         let ready = false;
@@ -221,7 +227,11 @@ export default function Home() {
           const currentDocs = await api<Doc[]>('/documents', undefined, false);
           setDocs(currentDocs);
           const current = currentDocs.find(doc => doc.id === uploaded.id);
-          if (current?.status === 'failed') throw new Error(current.last_error || current.error || 'PDF processing failed');
+          if (current?.status === 'failed') {
+            setAttachedFile(null);
+            setFocusedDocumentId(null);
+            throw new Error(current.last_error || current.error || 'PDF processing failed');
+          }
           if (current?.ready && !current.processing) { ready = true; break; }
           await new Promise(resolve => setTimeout(resolve, 1000));
         }
@@ -244,7 +254,7 @@ export default function Home() {
   }
 
   async function logout() {
-    await api('/auth/logout', { method: 'POST' }); setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]); setStagedFile(null); setAttachedFile(null); activeChatRef.current = null; setActiveChatId(null); setMenuOpen(false);
+    await api('/auth/logout', { method: 'POST' }); setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]); setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); activeChatRef.current = null; setActiveChatId(null); setMenuOpen(false);
   }
 
   if (loading) return <main className="flex min-h-screen items-center justify-center"><LoaderCircle className="animate-spin text-emerald-700" /></main>;
@@ -259,7 +269,7 @@ export default function Home() {
           <h1 className="text-6xl leading-[1.1] font-semibold tracking-[-.06em]">Answers you can <span className="text-[#b6e6c6]">trace back.</span></h1>
           <p className="mt-6 max-w-md text-lg leading-relaxed text-[#b8d5c7]">Bring your PDFs together. Ask anything. Get clear answers with the exact pages they came from.</p>
         </div>
-        <div className="relative flex items-center gap-3 text-sm text-[#b8d5c7]"><ShieldCheck size={18} /> Private documents. Grounded answers. Your control.</div>
+        <div className="relative flex items-center gap-3 text-sm text-[#b8d5c7]"><ShieldCheck size={18} /> Your documents stay in your account. Relevant excerpts are sent to our AI provider for answers.</div>
       </div>
       <div className="flex min-h-screen items-center justify-center px-6 py-12">
         <div className="w-full max-w-[420px]">
@@ -272,7 +282,7 @@ export default function Home() {
             <button disabled={busy} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#12684e] px-4 py-3.5 font-semibold text-white transition hover:bg-[#0d513d] disabled:opacity-50">{busy ? <LoaderCircle size={18} className="animate-spin" /> : <>{authMode === 'signup' ? 'Create account' : 'Sign in'} <ArrowRight size={18} /></>}</button>
           </form>
           <p className="mt-7 text-center text-sm text-[#728077]">{authMode === 'signup' ? 'Already have an account?' : 'New to clarity?'} <button className="font-semibold text-[#12684e] hover:underline" onClick={() => { setAuthMode(authMode === 'signup' ? 'login' : 'signup'); setError(''); }}>{authMode === 'signup' ? 'Sign in' : 'Create account'}</button></p>
-          <div className="mt-14 flex items-center justify-center gap-2 text-xs text-[#98a79a]"><ShieldCheck size={14} /> Only you can access your documents</div>
+          <div className="mt-14 flex items-center justify-center gap-2 text-xs text-[#98a79a]"><ShieldCheck size={14} /> Other users cannot access your documents; relevant excerpts are processed by our AI provider.</div>
         </div>
       </div>
     </main>
@@ -293,12 +303,12 @@ export default function Home() {
               <button onClick={() => void deleteChat(chat)} disabled={busy} aria-label={`Delete chat ${chat.title}`} className="px-2 py-2 text-[#777] opacity-0 hover:text-red-600 group-hover:opacity-100 focus:opacity-100"><Trash2 size={14} /></button>
             </div>)}
           </div>
-          <div className="mt-8 mb-2 flex items-center justify-between px-3 text-xs font-semibold text-[#777]"><span>Documents in this chat</span><span>{chatDocumentIds.length}</span></div>
+          <div className="mt-8 mb-2 flex items-center justify-between px-3 text-xs font-semibold text-[#777]"><span>Documents in this chat</span><span>{chatDocumentIds.length}/20</span></div>
           <div className="space-y-0.5">{docs.filter(doc => chatDocumentIds.includes(doc.id)).map(doc => <div key={doc.id} className="group rounded-lg px-3 py-2 hover:bg-[#ececec]">
             <div className="flex items-center gap-2 text-sm"><FileText size={15} className="shrink-0 text-[#666]" /><span className="min-w-0 flex-1 truncate" title={doc.name}>{doc.name}</span></div>
             <div className="mt-1 pl-6 text-xs text-[#777]">{doc.processing ? 'Processing…' : doc.status === 'failed' ? 'Failed' : doc.ready ? `${doc.page_count} pages ready` : 'Waiting'}</div>
             {doc.last_error && <p className="mt-1 pl-6 text-xs text-red-600">{doc.last_error}</p>}
-            <div className="mt-1 flex justify-end gap-3 text-xs text-[#777]"><button disabled={!doc.ready || !!doc.processing || busy} onClick={() => { setStagedFile(null); replaceId.current = null; setAttachedFile({ id: doc.id, name: doc.name }); }} className="hover:text-[#222] disabled:opacity-40">Use in chat</button><button disabled={!!doc.processing || busy} onClick={() => chooseFile(doc.id)} title="Replace PDF" className="hover:text-[#222] disabled:opacity-40"><RefreshCw size={13} /></button><button onClick={() => void remove(doc)} title="Delete PDF" className="hover:text-red-600"><Trash2 size={13} /></button></div>
+            <div className="mt-1 flex justify-end gap-3 text-xs text-[#777]"><button disabled={!doc.ready || !!doc.processing || busy} aria-pressed={focusedDocumentId === doc.id} onClick={() => { setStagedFile(null); replaceId.current = null; setAttachedFile(null); setFocusedDocumentId(doc.id); }} className="hover:text-[#222] disabled:opacity-40">{focusedDocumentId === doc.id ? 'Selected' : 'Use in chat'}</button><button disabled={!!doc.processing || busy} onClick={() => chooseFile(doc.id)} title="Replace this PDF with a new version" aria-label={`Replace ${doc.name}`} className="flex items-center gap-1 hover:text-[#222] disabled:opacity-40"><RefreshCw size={13} /> Replace</button><button onClick={() => void remove(doc)} title="Delete PDF" className="hover:text-red-600"><Trash2 size={13} /></button></div>
           </div>)}</div>
         </div>
         <div className="border-t border-[#e9e9e9] p-3"><div className="flex items-center gap-3 rounded-lg p-2"><div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#555] text-sm font-semibold text-white">{user.email[0].toUpperCase()}</div><div className="min-w-0 flex-1 truncate text-xs">{user.email}</div><button title="Sign out" aria-label="Sign out" onClick={() => void logout()} className="text-[#666] hover:text-black"><LogOut size={17} /></button></div></div>
@@ -310,15 +320,15 @@ export default function Home() {
           <div className="mx-auto max-w-3xl">
             {messages.length === 0 ? <div className="appear flex min-h-[55vh] flex-col items-center justify-center text-center"><div className="mb-6 flex h-12 w-12 items-center justify-center rounded-full bg-[#202123] text-white"><BookOpenText size={24} /></div><h2 className="text-2xl font-semibold tracking-tight md:text-3xl">What can I help with?</h2><div className="mt-8 flex max-w-xl flex-wrap justify-center gap-2">{starterQuestions.map(item => <button key={item} onClick={() => void ask(item)} className="rounded-full border border-[#e5e5e5] bg-white px-4 py-2 text-sm text-[#555] transition hover:bg-[#f5f5f5]">{item}</button>)}</div></div> :
               <div className="space-y-9 pb-10">{messages.map(message => <div key={message.id} className={`appear flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                {message.role === 'user' ? <div className="max-w-[85%] rounded-3xl bg-[#f4f4f4] px-5 py-3 text-sm leading-relaxed">{message.attachment_name && <div className="mb-2 flex items-center gap-2 rounded-lg border border-[#ddd] bg-white px-3 py-2 text-xs"><FileText size={15} /><span className="truncate">{message.attachment_name}</span></div>}{message.body}</div> : <div className="w-full max-w-2xl"><div className="mb-3 flex items-center gap-2 text-xs font-semibold text-[#777]"><span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#202123] text-white"><BookOpenText size={13} /></span> Clarity</div><div className="whitespace-pre-wrap text-[15px] leading-7">{message.body}</div>{message.citations.length > 0 && <div className="mt-5 border-t border-[#eee] pt-4"><div className="mb-3 text-xs font-semibold text-[#777]">Sources · {message.citations.length}</div><div className="flex flex-wrap gap-2">{message.citations.map((citation, i) => <div key={citation.chunkId} className="max-w-full"><button onClick={() => setSourceOpen(sourceOpen === citation.chunkId ? null : citation.chunkId)} className="flex max-w-full items-center gap-2 rounded-lg border border-[#e5e5e5] bg-white px-3 py-2 text-left text-xs hover:bg-[#f7f7f7]"><FileText size={13} className="shrink-0" /><span className="max-w-[190px] truncate">{citation.document}</span> p. {citation.page}<ChevronDown size={12} className={sourceOpen === citation.chunkId ? 'rotate-180' : ''} /></button>{sourceOpen === citation.chunkId && <div className="mt-2 max-w-md rounded-lg border border-[#e5e5e5] bg-[#fafafa] p-4 text-xs leading-5"><span className="mb-2 block font-semibold">Excerpt {i + 1} · Page {citation.page}</span>{citation.excerpt}</div>}</div>)}</div></div>}</div>}
+                {message.role === 'user' ? <div className="max-w-[85%] rounded-3xl bg-[#f4f4f4] px-5 py-3 text-sm leading-relaxed">{!message.body && message.attachment_name && <div className="flex items-center gap-2 text-xs"><FileText size={15} /><span className="truncate">{message.attachment_name}</span></div>}{message.body}</div> : <div className="w-full max-w-2xl"><div className="mb-3 flex items-center gap-2 text-xs font-semibold text-[#777]"><span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#202123] text-white"><BookOpenText size={13} /></span> Clarity</div><div className="whitespace-pre-wrap text-[15px] leading-7">{message.body}</div>{message.citations.length > 0 && <div className="mt-5 border-t border-[#eee] pt-4"><div className="mb-3 text-xs font-semibold text-[#777]">Sources · {message.citations.length}</div><div className="flex flex-wrap gap-2">{message.citations.map((citation, i) => <div key={citation.chunkId} className="max-w-full"><button onClick={() => setSourceOpen(sourceOpen === citation.chunkId ? null : citation.chunkId)} className="flex max-w-full items-center gap-2 rounded-lg border border-[#e5e5e5] bg-white px-3 py-2 text-left text-xs hover:bg-[#f7f7f7]"><FileText size={13} className="shrink-0" /><span className="max-w-[190px] truncate">{citation.document}</span> p. {citation.page}<ChevronDown size={12} className={sourceOpen === citation.chunkId ? 'rotate-180' : ''} /></button>{sourceOpen === citation.chunkId && <div className="mt-2 max-w-md rounded-lg border border-[#e5e5e5] bg-[#fafafa] p-4 text-xs leading-5"><span className="mb-2 block font-semibold">Excerpt {i + 1} · Page {citation.page}</span>{citation.excerpt}</div>}</div>)}</div></div>}</div>}
               </div>)}{busy && <div className="flex items-center gap-2 text-sm text-[#777]"><LoaderCircle size={16} className="animate-spin" /> Thinking...</div>}</div>}
             <div ref={bottom} />
           </div>
         </div>
         <div className="shrink-0 bg-white px-4 pb-3 pt-2 md:px-10"><form className="mx-auto max-w-3xl rounded-[26px] border border-[#e5e5e5] bg-[#f8f8f8] px-3 py-2 shadow-sm focus-within:border-[#bbb]" onSubmit={event => { event.preventDefault(); void ask(); }}>
-          {attachedFile && <div className="mb-2 flex max-w-xs items-center gap-3 rounded-xl border border-[#e1e1e1] bg-white px-3 py-2 text-left"><FileText size={20} className="shrink-0 text-[#555]" /><div className="min-w-0 flex-1"><div className="truncate text-sm font-medium" title={attachedFile.name}>{attachedFile.name}</div><div className="text-xs text-[#777]">{uploading ? `Uploading PDF… ${uploadProgress}%` : stagedFile ? 'Ready to send' : !attachedFile.id || docs.find(doc => doc.id === attachedFile.id)?.processing ? 'Processing PDF…' : docs.find(doc => doc.id === attachedFile.id)?.status === 'failed' ? 'Processing failed' : 'Available in your library'}</div></div><button type="button" disabled={busy} onClick={() => { setAttachedFile(null); setStagedFile(null); replaceId.current = null; }} aria-label="Remove file from composer" title={stagedFile ? 'Remove selected PDF' : 'Dismiss preview; PDF stays in your library'} className="rounded-full p-1 text-[#777] hover:bg-[#eee] disabled:opacity-50"><X size={15} /></button></div>}
+          {stagedFile && attachedFile && <div className="mb-2 flex max-w-xs items-center gap-3 rounded-xl border border-[#e1e1e1] bg-white px-3 py-2 text-left"><FileText size={20} className="shrink-0 text-[#555]" /><div className="min-w-0 flex-1"><div className="truncate text-sm font-medium" title={attachedFile.name}>{attachedFile.name}</div><div className="text-xs text-[#777]">{uploading ? `Uploading PDF… ${uploadProgress}%` : replaceId.current ? `Replacing ${docs.find(doc => doc.id === replaceId.current)?.name || 'existing PDF'} on Send` : 'Ready to upload on Send'}</div></div><button type="button" disabled={busy} onClick={() => { setAttachedFile(null); setStagedFile(null); replaceId.current = null; }} aria-label="Remove file from composer" title="Remove selected PDF" className="rounded-full p-1 text-[#777] hover:bg-[#eee] disabled:opacity-50"><X size={15} /></button></div>}
           <div className="flex items-center gap-2"><button type="button" disabled={busy} onClick={() => chooseFile()} aria-label="Attach PDF" title="Attach PDF" className="rounded-full p-2 hover:bg-[#e9e9e9] disabled:opacity-50"><Plus size={20} /></button><input aria-label="Message Clarity" value={question} onChange={event => setQuestion(event.target.value)} disabled={busy} maxLength={1000} placeholder={stagedFile ? 'Ask about this PDF (optional)' : 'Message Clarity'} className="min-w-0 flex-1 bg-transparent px-1 py-2 text-sm outline-none placeholder:text-[#888] disabled:opacity-60" /><button aria-label="Send message" type="submit" disabled={(!question.trim() && !stagedFile) || busy} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#202123] text-white disabled:bg-[#ccc]"><Send size={16} /></button></div>
-        </form><p className="mx-auto mt-2 max-w-3xl text-center text-[11px] text-[#999]">PDFs up to 500 MB · Clarity can make mistakes. Check important information.</p></div>
+        </form><p className="mx-auto mt-2 max-w-3xl text-center text-[11px] text-[#999]">PDFs up to 25 MiB · Clarity can make mistakes. Check important information.</p></div>
       </main>
     </div>
   );
