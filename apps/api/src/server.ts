@@ -7,9 +7,9 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { db, transaction, purgeChat, checkpoint } from './db.js';
+import { db, transaction, purgeChat, checkpoint, inferChatRelationships, setSupplementRelation } from './db.js';
 import { schedule } from './jobs.js';
-import { answer, generalAnswer } from './ai.js';
+import { answer, answerAcrossDocuments, generalAnswer } from './ai.js';
 import { retrieve, isSummaryQuestion, isExperienceQuestion, isDocumentQuestion, documentQueryTerms, type SearchChunk } from './retrieval.js';
 
 const app = express();
@@ -233,7 +233,7 @@ app.delete('/api/documents/:id', auth, (req, res) => {
   const userId = (req as unknown as UserRequest).userId;
   const doc = document(String(req.params.id), userId);
   if (!doc) { res.status(404).json({ error: 'Document not found' }); return; }
-  transaction(() => { purgeChat(userId, doc.id); db.prepare('DELETE FROM documents WHERE id=?').run(doc.id); });
+  transaction(() => { purgeChat(userId, doc.id); db.prepare('UPDATE chat_documents SET supplement_to_id=NULL WHERE supplement_to_id=?').run(doc.id); db.prepare('DELETE FROM documents WHERE id=?').run(doc.id); });
   checkpoint();
   res.json({ ok: true });
 });
@@ -291,21 +291,36 @@ app.get('/api/chats/:id/messages', auth, (req, res) => {
 app.get('/api/chats/:id/documents', auth, (req, res) => {
   const id = String(req.params.id), userId = (req as unknown as UserRequest).userId;
   if (!ownedChat(id, userId)) { res.status(404).json({ error: 'Chat not found' }); return; }
-  res.json(db.prepare(`SELECT d.id,d.name FROM chat_documents cd JOIN documents d ON d.id=cd.document_id
+  res.json(db.prepare(`SELECT d.id,d.name,cd.supplement_to_id AS supplementToDocumentId FROM chat_documents cd JOIN documents d ON d.id=cd.document_id
     WHERE cd.chat_id=? AND d.user_id=? ORDER BY d.created_at DESC`).all(id, userId));
 });
 
+function supplementTarget(chatId: string, userId: string, documentId: string, targetId: string | undefined): boolean {
+  if (!targetId) return true;
+  if (targetId === documentId || !db.prepare(`SELECT 1 FROM chat_documents cd
+    JOIN documents d ON d.id=cd.document_id WHERE cd.chat_id=? AND cd.document_id=? AND d.user_id=? AND d.active_version_id IS NOT NULL`)
+    .get(chatId, targetId, userId)) return false;
+  const ancestors = db.prepare(`WITH RECURSIVE ancestors(id) AS (
+    SELECT ? UNION ALL SELECT cd.supplement_to_id FROM chat_documents cd JOIN ancestors a ON cd.document_id=a.id
+    WHERE cd.chat_id=? AND cd.supplement_to_id IS NOT NULL
+  ) SELECT 1 FROM ancestors WHERE id=? LIMIT 1`).get(targetId, chatId, documentId);
+  return !ancestors;
+}
+
 app.post('/api/chats/:id/documents', auth, (req, res) => {
   const chatId = String(req.params.id), userId = (req as unknown as UserRequest).userId;
-  const parsed = z.object({ documentId: z.string().uuid() }).safeParse(req.body);
+  const parsed = z.object({ documentId: z.string().uuid(), supplementToDocumentId: z.string().uuid().optional() }).safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: 'Invalid document' }); return; }
   if (!ownedChat(chatId, userId)) { res.status(404).json({ error: 'Chat not found' }); return; }
   const doc = document(parsed.data.documentId, userId);
   if (!doc) { res.status(404).json({ error: 'Document not found' }); return; }
   if (!doc.active_version_id) { res.status(409).json({ error: 'Document is still processing' }); return; }
   if (!chatHasRoomFor(chatId, doc.id)) { res.status(409).json({ error: 'This chat already has 20 PDFs. Start a new chat to use another.' }); return; }
+  if (!supplementTarget(chatId, userId, doc.id, parsed.data.supplementToDocumentId)) { res.status(400).json({ error: 'Choose a PDF already attached to this chat as the supplement target' }); return; }
   transaction(() => {
-    db.prepare('INSERT OR IGNORE INTO chat_documents (chat_id,document_id) VALUES (?,?)').run(chatId, doc.id);
+    db.prepare('INSERT OR IGNORE INTO chat_documents (chat_id,document_id,supplement_to_id,relation_manual) VALUES (?,?,?,?)')
+      .run(chatId, doc.id, parsed.data.supplementToDocumentId || null, parsed.data.supplementToDocumentId ? 1 : 0);
+    inferChatRelationships(chatId, userId);
     const insert = db.prepare('INSERT INTO messages (id,user_id,chat_id,role,body,citations,attachment_name,created_at) VALUES (?,?,?,?,?,?,?,?)');
     const now = new Date().toISOString();
     insert.run(randomUUID(), userId, chatId, 'user', '', '[]', doc.name, now);
@@ -316,8 +331,25 @@ app.post('/api/chats/:id/documents', auth, (req, res) => {
   res.status(201).json({ ok: true });
 });
 
+app.patch('/api/chats/:id/documents/:documentId', auth, (req, res) => {
+  const chatId = String(req.params.id), documentId = String(req.params.documentId), userId = (req as unknown as UserRequest).userId;
+  const parsed = z.object({ supplementToDocumentId: z.string().uuid().nullable() }).safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: 'Choose a valid supplement target' }); return; }
+  if (!ownedChat(chatId, userId)) { res.status(404).json({ error: 'Chat not found' }); return; }
+  const link = db.prepare(`SELECT cd.supplement_to_id FROM chat_documents cd JOIN documents d ON d.id=cd.document_id
+    WHERE cd.chat_id=? AND cd.document_id=? AND d.user_id=?`).get(chatId, documentId, userId) as { supplement_to_id: string | null } | undefined;
+  if (!link) { res.status(404).json({ error: 'PDF is not attached to this chat' }); return; }
+  const target = parsed.data.supplementToDocumentId;
+  if (!supplementTarget(chatId, userId, documentId, target || undefined)) { res.status(400).json({ error: 'Choose a different PDF already attached to this chat' }); return; }
+  if (link.supplement_to_id === target) { res.json({ ok: true }); return; }
+  transaction(() => {
+    setSupplementRelation(chatId, documentId, target, true);
+  });
+  res.json({ ok: true });
+});
+
 app.post('/api/chat', auth, chatLimit, async (req, res) => {
-  const parsed = z.object({ question: z.string().trim().min(2).max(1000), chatId: z.string().uuid(), documentId: z.string().uuid().optional() }).safeParse(req.body);
+  const parsed = z.object({ question: z.string().trim().min(2).max(1000), chatId: z.string().uuid(), documentId: z.string().uuid().optional(), scopeDocumentId: z.string().uuid().optional(), supplementToDocumentId: z.string().uuid().optional() }).safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: 'Question must be 2–1000 characters' }); return; }
   const userId = (req as UserRequest).userId;
   if (!ownedChat(parsed.data.chatId, userId)) { res.status(404).json({ error: 'Chat not found' }); return; }
@@ -326,36 +358,53 @@ app.post('/api/chat', auth, chatLimit, async (req, res) => {
     if (!attached) { res.status(404).json({ error: 'Document not found' }); return; }
     if (!attached.active_version_id) { res.status(409).json({ error: 'Document is still processing' }); return; }
     if (!chatHasRoomFor(parsed.data.chatId, attached.id)) { res.status(409).json({ error: 'This chat already has 20 PDFs. Start a new chat to use another.' }); return; }
-    db.prepare('INSERT OR IGNORE INTO chat_documents (chat_id,document_id) VALUES (?,?)').run(parsed.data.chatId, attached.id);
+    if (!supplementTarget(parsed.data.chatId, userId, attached.id, parsed.data.supplementToDocumentId)) { res.status(400).json({ error: 'Choose a PDF already attached to this chat as the supplement target' }); return; }
+    transaction(() => {
+      db.prepare('INSERT OR IGNORE INTO chat_documents (chat_id,document_id,supplement_to_id,relation_manual) VALUES (?,?,?,?)')
+        .run(parsed.data.chatId, attached.id, parsed.data.supplementToDocumentId || null, parsed.data.supplementToDocumentId ? 1 : 0);
+      inferChatRelationships(parsed.data.chatId, userId);
+    });
   }
-  const latest = db.prepare(`SELECT d.id FROM chat_documents cd
-    JOIN documents d ON d.id=cd.document_id AND d.user_id=?
-    JOIN versions v ON v.id=d.active_version_id
-    WHERE cd.chat_id=? ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1`)
-    .get(userId, parsed.data.chatId) as { id: string } | undefined;
-  const sourceDocumentId = parsed.data.documentId || latest?.id || null;
-  const chunks = db.prepare(`SELECT c.id,c.version_id,c.page,c.text,d.name FROM chunks c
+  if (parsed.data.scopeDocumentId && !db.prepare(`SELECT 1 FROM chat_documents cd JOIN documents d ON d.id=cd.document_id
+    WHERE cd.chat_id=? AND cd.document_id=? AND d.user_id=? AND d.active_version_id IS NOT NULL`).get(parsed.data.chatId, parsed.data.scopeDocumentId, userId)) {
+    res.status(404).json({ error: 'Selected PDF is not attached to this chat' }); return;
+  }
+  const chunks = db.prepare(`SELECT c.id,c.version_id,c.page,c.text,d.name,d.id AS document_id,
+      cd.supplement_to_id,v.created_at FROM chunks c
     JOIN documents d ON d.active_version_id=c.version_id
+    JOIN versions v ON v.id=c.version_id
     JOIN chat_documents cd ON cd.document_id=d.id
-    WHERE d.user_id=? AND cd.chat_id=? AND d.id=? ORDER BY c.rowid`)
-    .all(userId, parsed.data.chatId, sourceDocumentId) as SearchChunk[];
+    WHERE d.user_id=? AND cd.chat_id=? AND (? IS NULL OR d.id=?) ORDER BY c.rowid`)
+    .all(userId, parsed.data.chatId, parsed.data.scopeDocumentId || null, parsed.data.scopeDocumentId || null) as SearchChunk[];
   const history = (db.prepare('SELECT role,body FROM messages WHERE chat_id=? AND user_id=? ORDER BY rowid DESC LIMIT 6')
     .all(parsed.data.chatId, userId) as { role: string; body: string }[]).reverse();
   const lastQuestion = [...history].reverse().find(item => item.role === 'user')?.body || '';
   const followUp = /^(?:and|what about|how about|but|actually|is it|does it|when does it)\b/i.test(parsed.data.question);
   const broadQuestion = isSummaryQuestion(parsed.data.question) || isExperienceQuestion(parsed.data.question)
     || (isExperienceQuestion(lastQuestion) && /\b(?:but|actually|incorrect|wrong|i can see|i think)\b/i.test(parsed.data.question));
-  const selectedChunks = retrieve(broadQuestion ? 'summarize' : followUp ? `${parsed.data.question} ${lastQuestion}` : parsed.data.question, chunks);
-  const evidence = selectedChunks.map(chunk => ({ id: chunk.id, name: chunk.name, page: chunk.page, text: chunk.text }));
+  const singleFact = !broadQuestion && !/\b(?:and|compare|difference|changed|previous|old|before|both|all|each|list)\b/i.test(parsed.data.question);
+  const selectedChunks = retrieve(broadQuestion ? 'summarize' : followUp ? `${parsed.data.question} ${lastQuestion}` : parsed.data.question,
+    chunks, singleFact ? 20 : 8, !singleFact);
+  const evidence = selectedChunks.map(chunk => ({ id: chunk.id, name: chunk.name, page: chunk.page, text: chunk.text,
+    documentId: chunk.document_id!, supplementToId: chunk.supplement_to_id || null, createdAt: chunk.created_at! }));
   const asksAboutDocuments = isDocumentQuestion(parsed.data.question) || isSummaryQuestion(parsed.data.question) ||
     (!chunks.length && matchesLibrary(parsed.data.question, userId)) ||
     (!chunks.length && /^\s*(?:and|what about|how about|does it|is it|when does it)\b/i.test(parsed.data.question) &&
       history.at(-1)?.body.startsWith('No PDF is attached to this chat.'));
-  const reply = evidence.length ? await answer(parsed.data.question, evidence, history) :
-    chunks.length ? { answer: "I couldn't verify that from the PDFs attached to this chat.", citations: [], supported: false } :
-    asksAboutDocuments ?
-      { answer: 'No PDF is attached to this chat. Attach the document here to ask about its contents.', citations: [], supported: false } :
-    { answer: await generalAnswer(parsed.data.question, history, false), citations: [], supported: false };
+  let reply: { answer: string; citations: string[]; supported: boolean };
+  try {
+    reply = evidence.length ? await (singleFact && new Set(evidence.map(item => item.documentId)).size > 1
+      ? answerAcrossDocuments(parsed.data.question, evidence, history) : answer(parsed.data.question, evidence, history)) :
+      chunks.length ? { answer: "I couldn't verify that from the PDFs attached to this chat.", citations: [], supported: false } :
+      asksAboutDocuments ?
+        { answer: 'No PDF is attached to this chat. Attach the document here to ask about its contents.', citations: [], supported: false } :
+      { answer: await generalAnswer(parsed.data.question, history, false), citations: [], supported: false };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('HTTP 413')) {
+      res.status(413).json({ error: 'This question needs too much PDF text. Ask about a narrower section or select one PDF.' }); return;
+    }
+    throw error;
+  }
   // An upload/replacement/deletion may complete during the model request.
   const stillActive = db.prepare(`SELECT 1 FROM chunks c JOIN documents d ON d.active_version_id=c.version_id
     JOIN chat_documents cd ON cd.document_id=d.id WHERE c.id=? AND d.user_id=? AND cd.chat_id=?`);
@@ -373,7 +422,8 @@ app.post('/api/chat', auth, chatLimit, async (req, res) => {
     insert.run(randomUUID(), userId, parsed.data.chatId, 'user', parsed.data.question, '[]', attachmentName, now);
     const assistantId = randomUUID();
     insert.run(assistantId, userId, parsed.data.chatId, 'assistant', reply.answer, JSON.stringify(citations), null, now);
-    for (const versionId of new Set(chunks.map(chunk => chunk.version_id))) {
+    db.prepare('UPDATE messages SET source_tracked=1 WHERE id=?').run(assistantId);
+    for (const versionId of new Set(chunks.filter(chunk => reply.citations.includes(chunk.id)).map(chunk => chunk.version_id))) {
       db.prepare('INSERT INTO message_sources (message_id,version_id) VALUES (?,?)').run(assistantId, versionId);
     }
     db.prepare("UPDATE chats SET title=CASE WHEN title='New chat' THEN ? ELSE title END,updated_at=? WHERE id=? AND user_id=?")

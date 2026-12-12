@@ -1,4 +1,5 @@
-export type SearchChunk = { id: string; version_id: string; page: number; text: string; name: string };
+export type SearchChunk = { id: string; version_id: string; page: number; text: string; name: string;
+  document_id?: string; supplement_to_id?: string | null; created_at?: string };
 const stop = new Set('the and for with from that this what where when who how does have has are was were can you your into about show tell please document documents page any all is in on at of to a an it by or as be do i my'.split(' '));
 function terms(text: string): string[] {
   return (text.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || []).filter(token => !stop.has(token));
@@ -40,9 +41,10 @@ function representativeChunks(chunks: SearchChunk[], limit: number): SearchChunk
   return result;
 }
 
-// BM25 over the selected active version's chunks (at most 10,000 chunks).
-export function retrieve(question: string, chunks: SearchChunk[], limit = 6): SearchChunk[] {
-  if (isSummaryQuestion(question) || isExperienceQuestion(question)) return representativeChunks(chunks, limit);
+// Rank active chunks in the chat, then reserve a place for each matching document.
+export function retrieve(question: string, chunks: SearchChunk[], limit = 8, applySupplementPrecedence = true): SearchChunk[] {
+  if (isSummaryQuestion(question) || isExperienceQuestion(question))
+    return representativeChunks(chunks, Math.max(limit, new Set(chunks.map(chunk => chunk.version_id)).size));
   const query = [...new Set(terms(question))];
   if (!query.length || !chunks.length) return [];
   const tokenized = chunks.map(chunk => terms(chunk.text));
@@ -62,6 +64,20 @@ export function retrieve(question: string, chunks: SearchChunk[], limit = 6): Se
     return { chunk, score, matches };
   }).filter(item => item.score > 0);
   const bestCoverage = ranked.reduce((best, item) => Math.max(best, item.matches), 0);
-  return ranked.filter(item => item.matches === bestCoverage)
-    .sort((a, b) => b.score - a.score).slice(0, limit).map(item => item.chunk);
+  const groups = new Map<string, typeof ranked>();
+  const coverage = new Map(ranked.map(item => [item.chunk.id, item.matches]));
+  const matchingTerms = new Map(ranked.map(item => [item.chunk.id, new Set(query.filter(term => terms(item.chunk.text).includes(term)))]));
+  for (const item of ranked.filter(item => item.matches >= Math.min(bestCoverage, 2)).sort((a, b) => b.score - a.score)) {
+    const key = item.chunk.document_id || item.chunk.version_id;
+    groups.set(key, [...(groups.get(key) || []), item]);
+  }
+  const ordered = [...groups.values()].sort((a, b) => b[0].score - a[0].score);
+  const result: SearchChunk[] = [];
+  for (let index = 0; index < 3 && result.length < limit && ordered.some(group => index < group.length); index++)
+    for (const group of ordered) if (group[index] && result.length < limit) result.push(group[index].chunk);
+  if (!applySupplementPrecedence || /\b(?:compare|difference|changed|previous|old|before|both)\b/i.test(question) || bestCoverage < 2) return result;
+  return result.filter(base => !result.some(update => update.supplement_to_id === base.document_id &&
+    update.document_id !== base.document_id &&
+    (coverage.get(update.id) || 0) >= (coverage.get(base.id) || 0) &&
+    [...(matchingTerms.get(base.id) || [])].every(term => matchingTerms.get(update.id)?.has(term))));
 }

@@ -31,11 +31,12 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
   const mock = createServer(async (request, response) => {
     let body = '';
     for await (const piece of request) body += piece.toString();
+    if (body.includes('FORCE_PROVIDER_413')) { response.statusCode = 413; response.end(); return; }
     const payload = JSON.parse(body);
     const content = payload.messages?.[1]?.content as string;
     const id = content?.match(/chunkId=([\w-]+)/)?.[1];
     const excerpts = content?.split('<excerpts>\n')[1] || '';
-    const quote = excerpts.match(/\n([^\n]*?(?:Cancellation notice|Renewal is automatic)[^\n]*)/)?.[1] || '';
+    const quote = excerpts.match(/\n([^\n]*?(?:Cancellation notice|Renewal is automatic|Annual service fee)[^\n]*)/)?.[1] || '';
     response.setHeader('content-type', 'application/json');
     response.end(JSON.stringify({ choices: [{ message: { content: payload.response_format
       ? JSON.stringify({ answer: quote, citations: [id], supported: true })
@@ -62,8 +63,8 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     assert.equal(result.status, 201);
     return result.headers.get('set-cookie')!.split(';')[0];
   }
-  async function upload(cookie: string, content: string, path = '/documents', method = 'POST') {
-    const form = new FormData(); form.append('file', await pdf(content), 'policy.pdf');
+  async function upload(cookie: string, content: string, path = '/documents', method = 'POST', fileName = 'policy.pdf') {
+    const form = new FormData(); form.append('file', await pdf(content), fileName);
     return await request(path, cookie, method, form);
   }
   async function ready(cookie: string) {
@@ -156,30 +157,87 @@ test('tenant isolation, cited chat, replacement and deletion', { timeout: 30000 
     assert.match(afterDeletion[7].body, /source document changed or was deleted/);
     assert.deepEqual(afterDeletion[7].citations, []);
     assert.equal((await request(`/chats/${secondChat}/messages`, alice)).data.length, 10);
-    const tenUpload = await upload(alice, 'Cancellation notice is 10 days.');
+    const versionsChat = (await request('/chats', alice, 'POST')).data.id as string;
+    assert.equal((await upload(alice, 'Annual service fee is USD 240.', '/documents', 'POST', '03-contract-version-2.pdf')).result.status, 202);
+    const newerVersion = await ready(alice);
+    assert.equal((await request(`/chats/${versionsChat}/documents`, alice, 'POST', JSON.stringify({ documentId: newerVersion.id }), { 'Content-Type': 'application/json' })).result.status, 201);
+    assert.equal((await upload(alice, 'Annual service fee is USD 120. Cancellation notice is 30 days.', '/documents', 'POST', '02-contract-version-1.pdf')).result.status, 202);
+    const olderVersion = await ready(alice);
+    assert.equal((await request(`/chats/${versionsChat}/documents`, alice, 'POST', JSON.stringify({ documentId: olderVersion.id }), { 'Content-Type': 'application/json' })).result.status, 201);
+    const inferred = (await request(`/chats/${versionsChat}/documents`, alice)).data;
+    assert.equal(inferred.find((link: { id: string }) => link.id === olderVersion.id).supplementToDocumentId, newerVersion.id);
+    const inferredFee = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: versionsChat }), { 'Content-Type': 'application/json' });
+    assert.match(inferredFee.data.answer, /USD 120/);
+    assert.doesNotMatch(inferredFee.data.answer, /USD 240/);
+    const inferredNotice = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: versionsChat }), { 'Content-Type': 'application/json' });
+    assert.match(inferredNotice.data.answer, /30 days/);
+    assert.equal((await upload(alice, 'Annual service fee is USD 120. Cancellation notice is 30 days.', '/documents', 'POST', '02-contract-version-1.pdf')).result.status, 202);
+    const duplicateBase = await ready(alice);
+    assert.equal((await request(`/chats/${versionsChat}/documents`, alice, 'POST', JSON.stringify({ documentId: duplicateBase.id }), { 'Content-Type': 'application/json' })).result.status, 201);
+    const afterDuplicate = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: versionsChat }), { 'Content-Type': 'application/json' });
+    assert.match(afterDuplicate.data.answer, /USD 120/);
+    assert.doesNotMatch(afterDuplicate.data.answer, /USD 240/);
+    assert.equal(afterDuplicate.data.citations.length, 1);
+    const tooLarge = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee FORCE_PROVIDER_413?', chatId: versionsChat }), { 'Content-Type': 'application/json' });
+    assert.equal(tooLarge.result.status, 413);
+    assert.match(tooLarge.data.error, /narrower section/);
+    const contentChat = (await request('/chats', alice, 'POST')).data.id as string;
+    assert.equal((await upload(alice, 'Contract ID ABC-123 Version 1 Annual service fee is USD 120.', '/documents', 'POST', 'signed.pdf')).result.status, 202);
+    const contentBase = await ready(alice);
+    assert.equal((await request(`/chats/${contentChat}/documents`, alice, 'POST', JSON.stringify({ documentId: contentBase.id }), { 'Content-Type': 'application/json' })).result.status, 201);
+    const historical = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: contentChat }), { 'Content-Type': 'application/json' });
+    assert.match(historical.data.answer, /USD 120/);
+    assert.equal((await upload(alice, 'Contract ID ABC-123 Version 2 Annual service fee is USD 240.', '/documents', 'POST', 'revised.pdf')).result.status, 202);
+    const contentUpdate = await ready(alice);
+    assert.equal((await request(`/chats/${contentChat}/documents`, alice, 'POST', JSON.stringify({ documentId: contentUpdate.id }), { 'Content-Type': 'application/json' })).result.status, 201);
+    assert.match((await request(`/chats/${contentChat}/messages`, alice)).data.find((message: { role: string; body: string }) => message.role === 'assistant' && message.body.includes('USD 120')).body, /USD 120/);
+    assert.equal((await request(`/chats/${contentChat}/documents`, alice)).data.find((link: { id: string }) => link.id === contentUpdate.id).supplementToDocumentId, contentBase.id);
+    const contentFee = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: contentChat }), { 'Content-Type': 'application/json' });
+    assert.match(contentFee.data.answer, /USD 240/);
+    assert.doesNotMatch(contentFee.data.answer, /USD 120/);
+    assert.equal((await upload(alice, 'Contract ID XYZ-999 Version 2 Annual service fee is USD 360.', '/documents', 'POST', 'other.pdf')).result.status, 202);
+    const unrelated = await ready(alice);
+    assert.equal((await request(`/chats/${contentChat}/documents`, alice, 'POST', JSON.stringify({ documentId: unrelated.id }), { 'Content-Type': 'application/json' })).result.status, 201);
+    const unresolved = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: contentChat }), { 'Content-Type': 'application/json' });
+    assert.match(unresolved.data.answer, /cannot verify which PDF is current/);
+    assert.match(unresolved.data.answer, /USD 240/);
+    assert.match(unresolved.data.answer, /USD 360/);
+    assert.equal(unresolved.data.citations.length, 2);
+    const tenUpload = await upload(alice, 'Cancellation notice is 10 days. Annual service fee is USD 120.');
     assert.equal(tenUpload.result.status, 202);
     const ten = await ready(alice);
-    const twentyUpload = await upload(alice, 'Cancellation notice is 20 days.');
+    const twentyUpload = await upload(alice, 'Annual service fee is USD 150.');
     assert.equal(twentyUpload.result.status, 202);
     const twenty = await ready(alice);
+    assert.equal((await request(`/chats/${firstChat}/documents`, alice, 'POST', JSON.stringify({ documentId: twenty.id,
+      supplementToDocumentId: randomUUID() }), { 'Content-Type': 'application/json' })).result.status, 400);
     for (const id of [ten.id, twenty.id]) {
       const linked = await request(`/chats/${firstChat}/documents`, alice, 'POST', JSON.stringify({ documentId: id }), { 'Content-Type': 'application/json' });
       assert.equal(linked.result.status, 201);
     }
+    assert.equal((await request(`/chats/${firstChat}/documents/${twenty.id}`, bob, 'PATCH', JSON.stringify({ supplementToDocumentId: ten.id }), { 'Content-Type': 'application/json' })).result.status, 404);
+    assert.equal((await request(`/chats/${firstChat}/documents/${twenty.id}`, alice, 'PATCH', JSON.stringify({ supplementToDocumentId: ten.id }), { 'Content-Type': 'application/json' })).result.status, 200);
+    assert.equal((await request(`/chats/${firstChat}/documents`, alice)).data.find((link: { id: string }) => link.id === twenty.id).supplementToDocumentId, ten.id);
+    assert.equal((await request(`/chats/${firstChat}/documents/${ten.id}`, alice, 'PATCH', JSON.stringify({ supplementToDocumentId: twenty.id }), { 'Content-Type': 'application/json' })).result.status, 400);
     const latestAnswer = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat }), { 'Content-Type': 'application/json' });
-    assert.match(latestAnswer.data.answer, /20 days/);
-    assert.doesNotMatch(latestAnswer.data.answer, /10 days/);
+    assert.match(latestAnswer.data.answer, /10 days/);
+    assert.equal(latestAnswer.data.citations[0].chunkId !== undefined, true);
     assert.equal(latestAnswer.data.citations.length, 1);
+    const updatedFee = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: firstChat }), { 'Content-Type': 'application/json' });
+    assert.match(updatedFee.data.answer, /USD 150/);
+    assert.doesNotMatch(updatedFee.data.answer, /USD 120/);
     const absent = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the archive key for section 35?', chatId: firstChat }), { 'Content-Type': 'application/json' });
     assert.equal(absent.data.supported, false);
     assert.match(absent.data.answer, /couldn't verify/i);
     assert.deepEqual(absent.data.citations, []);
-    const selectedTen = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat, documentId: ten.id }), { 'Content-Type': 'application/json' });
+    const selectedTen = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat, scopeDocumentId: ten.id }), { 'Content-Type': 'application/json' });
     assert.match(selectedTen.data.answer, /10 days/);
-    assert.doesNotMatch(selectedTen.data.answer, /20 days/);
-    const selectedTwenty = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the cancellation notice?', chatId: firstChat, documentId: twenty.id }), { 'Content-Type': 'application/json' });
-    assert.match(selectedTwenty.data.answer, /20 days/);
-    assert.doesNotMatch(selectedTwenty.data.answer, /10 days/);
+    const selectedTwenty = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: firstChat, scopeDocumentId: twenty.id }), { 'Content-Type': 'application/json' });
+    assert.match(selectedTwenty.data.answer, /USD 150/);
+    assert.equal((await request(`/documents/${twenty.id}`, alice, 'DELETE')).result.status, 200);
+    const restoredFee = await request('/chat', alice, 'POST', JSON.stringify({ question: 'What is the annual service fee?', chatId: firstChat }), { 'Content-Type': 'application/json' });
+    assert.match(restoredFee.data.answer, /USD 120/);
+    assert.match((await request(`/chats/${firstChat}/messages`, alice)).data.at(-3).body, /source document changed/);
     const userId = JSON.parse(Buffer.from(alice.split('.')[1], 'base64url').toString()).sub as string;
     const directDb = new DatabaseSync(join(directory, 'test.sqlite'));
     try {

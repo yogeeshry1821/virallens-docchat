@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { db, purgeChat, transaction, checkpoint } from './db.js';
+import { db, purgeChat, transaction, checkpoint, inferChatRelationships } from './db.js';
 import { extract } from './pdf.js';
 
 let running = false;
@@ -31,6 +31,8 @@ export async function work(): Promise<void> {
             purgeChat(next.user_id, next.document_id);
             db.prepare('DELETE FROM versions WHERE id=?').run(doc.active_version_id);
           }
+          const chats = db.prepare('SELECT chat_id FROM chat_documents WHERE document_id=?').all(next.document_id) as { chat_id: string }[];
+          for (const chat of chats) inferChatRelationships(chat.chat_id, next.user_id);
           db.prepare('DELETE FROM uploads WHERE version_id=?').run(next.id);
         });
         checkpoint();

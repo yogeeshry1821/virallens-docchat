@@ -7,6 +7,7 @@ type Citation = { chunkId: string; document: string; page: number; excerpt: stri
 type Doc = { id: string; name: string; created_at: string; status: 'queued' | 'processing' | 'ready' | 'failed' | null; error: string | null; last_error: string | null; page_count: number | null; ready: number; processing: number };
 type Message = { id: string; role: 'user' | 'assistant'; body: string; citations: Citation[]; attachment_name?: string | null };
 type Chat = { id: string; title: string; created_at: string; updated_at: string };
+type ChatDocument = { id: string; name: string; supplementToDocumentId: string | null };
 
 async function api<T>(path: string, init?: RequestInit, activity = true): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -33,6 +34,7 @@ export default function Home() {
   const [password, setPassword] = useState('');
   const [docs, setDocs] = useState<Doc[]>([]);
   const [chatDocumentIds, setChatDocumentIds] = useState<string[]>([]);
+  const [chatDocuments, setChatDocuments] = useState<ChatDocument[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -59,10 +61,10 @@ export default function Home() {
     activeChatRef.current = selected; setActiveChatId(selected);
     const [nextMessages, linkedDocs] = selected ? await Promise.all([
       api<Message[]>(`/chats/${selected}/messages`, undefined, activity),
-      api<{ id: string }[]>(`/chats/${selected}/documents`, undefined, activity)
+      api<ChatDocument[]>(`/chats/${selected}/documents`, undefined, activity)
     ]) : [[], []];
-    if (activeChatRef.current === selected && !newChatRef.current) { setMessages(nextMessages); setChatDocumentIds(linkedDocs.map(doc => doc.id)); }
-    if (!selected) setChatDocumentIds([]);
+    if (activeChatRef.current === selected && !newChatRef.current) { setMessages(nextMessages); setChatDocumentIds(linkedDocs.map(doc => doc.id)); setChatDocuments(linkedDocs); }
+    if (!selected) { setChatDocumentIds([]); setChatDocuments([]); }
   }, []);
 
   async function selectChat(id: string) {
@@ -73,9 +75,9 @@ export default function Home() {
     try {
       const [nextMessages, linkedDocs] = await Promise.all([
         api<Message[]>(`/chats/${id}/messages`),
-        api<{ id: string }[]>(`/chats/${id}/documents`)
+        api<ChatDocument[]>(`/chats/${id}/documents`)
       ]);
-      if (activeChatRef.current === id) { setMessages(nextMessages); setChatDocumentIds(linkedDocs.map(doc => doc.id)); }
+      if (activeChatRef.current === id) { setMessages(nextMessages); setChatDocumentIds(linkedDocs.map(doc => doc.id)); setChatDocuments(linkedDocs); }
     }
     catch (err) { setError((err as Error).message); }
   }
@@ -84,7 +86,7 @@ export default function Home() {
     if (busy) return;
     newChatRef.current = true; activeChatRef.current = null; setActiveChatId(null);
     setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); replaceId.current = null;
-    setMessages([]); setChatDocumentIds([]); setQuestion(''); setSourceOpen(null); setMenuOpen(false); setError('');
+    setMessages([]); setChatDocumentIds([]); setChatDocuments([]); setQuestion(''); setSourceOpen(null); setMenuOpen(false); setError('');
   }
 
   async function deleteChat(chat: Chat) {
@@ -104,7 +106,7 @@ export default function Home() {
 
   useEffect(() => {
     const expire = () => {
-      setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]);
+      setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]); setChatDocuments([]);
       setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); setQuestion(''); setBusy(false); setError(''); setAuthMode('login');
       activeChatRef.current = null; setActiveChatId(null);
     };
@@ -165,7 +167,8 @@ export default function Home() {
       if (fileInput.current) fileInput.current.value = '';
       return;
     }
-    setError(''); setStagedFile(file); setAttachedFile({ id: null, name: file.name }); setFocusedDocumentId(null);
+    setError(''); setStagedFile(file); setAttachedFile({ id: null, name: file.name });
+    setFocusedDocumentId(null);
     setUploadProgress(0);
     if (fileInput.current) fileInput.current.value = '';
   }
@@ -181,6 +184,17 @@ export default function Home() {
     catch (err) { setError((err as Error).message); }
   }
 
+  async function updateSupplement(documentId: string, targetId: string | null) {
+    if (!activeChatRef.current || busy) return;
+    setBusy(true); setError('');
+    try {
+      await api(`/chats/${activeChatRef.current}/documents/${documentId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ supplementToDocumentId: targetId }) });
+      await refresh();
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+
   async function ask(value = question) {
     const text = value.trim();
     if ((!text && !stagedFile) || busy) return;
@@ -189,6 +203,7 @@ export default function Home() {
       setError('This chat already has 20 PDFs. Start a new chat to use another.'); return;
     }
     setError(''); setBusy(true); setQuestion('');
+    const scopeDocumentId = stagedFile ? undefined : focusedDocumentId || undefined;
     setMessages(previous => [...previous, { id: `temp-${Date.now()}`, role: 'user', body: text, citations: [], attachment_name: attachedFile?.name }]);
     try {
       let sendDocumentId = attachedFile?.id || focusedDocumentId || undefined;
@@ -219,7 +234,7 @@ export default function Home() {
         sendDocumentId = uploaded.id;
         setStagedFile(null); replaceId.current = null;
         setAttachedFile(null);
-        setFocusedDocumentId(uploaded.id);
+        setFocusedDocumentId(null);
         setUploading(false);
         setUploadProgress(100);
         let ready = false;
@@ -245,7 +260,7 @@ export default function Home() {
       if (!text && sendDocumentId) {
         await api(`/chats/${chatId}/documents`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ documentId: sendDocumentId }) });
       } else {
-        await api('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: text, chatId, documentId: sendDocumentId }) });
+        await api('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: text, chatId, documentId: sendDocumentId, scopeDocumentId }) });
       }
       setAttachedFile(null);
       await refresh();
@@ -254,7 +269,7 @@ export default function Home() {
   }
 
   async function logout() {
-    await api('/auth/logout', { method: 'POST' }); setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]); setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); activeChatRef.current = null; setActiveChatId(null); setMenuOpen(false);
+    await api('/auth/logout', { method: 'POST' }); setUser(null); setDocs([]); setChats([]); setMessages([]); setChatDocumentIds([]); setChatDocuments([]); setStagedFile(null); setAttachedFile(null); setFocusedDocumentId(null); activeChatRef.current = null; setActiveChatId(null); setMenuOpen(false);
   }
 
   if (loading) return <main className="flex min-h-screen items-center justify-center"><LoaderCircle className="animate-spin text-emerald-700" /></main>;
@@ -308,7 +323,14 @@ export default function Home() {
             <div className="flex items-center gap-2 text-sm"><FileText size={15} className="shrink-0 text-[#666]" /><span className="min-w-0 flex-1 truncate" title={doc.name}>{doc.name}</span></div>
             <div className="mt-1 pl-6 text-xs text-[#777]">{doc.processing ? 'Processing…' : doc.status === 'failed' ? 'Failed' : doc.ready ? `${doc.page_count} pages ready` : 'Waiting'}</div>
             {doc.last_error && <p className="mt-1 pl-6 text-xs text-red-600">{doc.last_error}</p>}
-            <div className="mt-1 flex justify-end gap-3 text-xs text-[#777]"><button disabled={!doc.ready || !!doc.processing || busy} aria-pressed={focusedDocumentId === doc.id} onClick={() => { setStagedFile(null); replaceId.current = null; setAttachedFile(null); setFocusedDocumentId(doc.id); }} className="hover:text-[#222] disabled:opacity-40">{focusedDocumentId === doc.id ? 'Selected' : 'Use in chat'}</button><button disabled={!!doc.processing || busy} onClick={() => chooseFile(doc.id)} title="Replace this PDF with a new version" aria-label={`Replace ${doc.name}`} className="flex items-center gap-1 hover:text-[#222] disabled:opacity-40"><RefreshCw size={13} /> Replace</button><button onClick={() => void remove(doc)} title="Delete PDF" className="hover:text-red-600"><Trash2 size={13} /></button></div>
+            {chatDocumentIds.length > 1 && <label className="mt-1 flex items-center gap-1 pl-6 text-xs text-[#777]">Updates
+              <select aria-label={`Relationship for ${doc.name}`} value={chatDocuments.find(link => link.id === doc.id)?.supplementToDocumentId || ''}
+                onChange={event => void updateSupplement(doc.id, event.target.value || null)} disabled={busy} className="min-w-0 flex-1 rounded border border-[#ddd] bg-white px-1 py-0.5 disabled:opacity-50">
+                <option value="">Independent PDF</option>
+                {chatDocuments.filter(link => link.id !== doc.id).map(link => <option key={link.id} value={link.id}>{link.name}</option>)}
+              </select>
+            </label>}
+            <div className="mt-1 flex justify-end gap-3 text-xs text-[#777]"><button disabled={!doc.ready || !!doc.processing || busy} aria-pressed={focusedDocumentId === doc.id} onClick={() => { setStagedFile(null); replaceId.current = null; setAttachedFile(null); setFocusedDocumentId(focusedDocumentId === doc.id ? null : doc.id); }} className="hover:text-[#222] disabled:opacity-40">{focusedDocumentId === doc.id ? 'Search all' : 'Use in chat'}</button><button disabled={!!doc.processing || busy} onClick={() => chooseFile(doc.id)} title="Replace this PDF with a new version" aria-label={`Replace ${doc.name}`} className="flex items-center gap-1 hover:text-[#222] disabled:opacity-40"><RefreshCw size={13} /> Replace</button><button onClick={() => void remove(doc)} title="Delete PDF" className="hover:text-red-600"><Trash2 size={13} /></button></div>
           </div>)}</div>
         </div>
         <div className="border-t border-[#e9e9e9] p-3"><div className="flex items-center gap-3 rounded-lg p-2"><div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#555] text-sm font-semibold text-white">{user.email[0].toUpperCase()}</div><div className="min-w-0 flex-1 truncate text-xs">{user.email}</div><button title="Sign out" aria-label="Sign out" onClick={() => void logout()} className="text-[#666] hover:text-black"><LogOut size={17} /></button></div></div>
