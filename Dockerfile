@@ -17,8 +17,8 @@ FROM node:24-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production \
     API_PORT=4000 \
-    DATABASE_PATH=/data/docchat.sqlite \
-    PUBLIC_ORIGIN=http://localhost:3000
+    DATA_DIR=/data \
+    PORT=10000
 
 # The root start script uses concurrently to run the API and Next.js together.
 COPY --from=build /app/package.json /app/package-lock.json ./
@@ -33,7 +33,7 @@ RUN mkdir -p /data && chown -R node:node /app /data
 USER node
 
 VOLUME ["/data"]
-EXPOSE 3000
+EXPOSE 10000
 
 CMD ["npm", "start"]
 

@@ -17,7 +17,7 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '32kb' }), cookieParser());
 const secret = process.env.SESSION_SECRET;
 if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters');
-const publicOrigin = process.env.PUBLIC_ORIGIN || 'http://localhost:3000';
+const publicOrigin = process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL || 'http://localhost:3000';
 
 // Same-site cookies and strict Origin checks protect mutations through browser sessions.
 app.use('/api', (req, res, next) => {
@@ -123,14 +123,14 @@ app.post('/api/uploads', auth, (req, res) => {
 });
 
 app.get('/api/uploads/:id/status', auth, (req, res) => {
-  const session = db.prepare('SELECT id,total_chunks,status,expires_at FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), (req as UserRequest).userId) as { id: string; total_chunks: number; status: string; expires_at: string } | undefined;
+  const session = db.prepare('SELECT id,total_chunks,status,expires_at FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), (req as unknown as UserRequest).userId) as { id: string; total_chunks: number; status: string; expires_at: string } | undefined;
   if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
   const received = (db.prepare('SELECT chunk_index FROM upload_chunks WHERE upload_id=? ORDER BY chunk_index').all(session.id) as { chunk_index: number }[]).map(row => row.chunk_index);
   res.json({ uploadId: session.id, status: session.status, receivedChunks: received, totalChunks: session.total_chunks, expiresAt: session.expires_at });
 });
 
 app.put('/api/uploads/:id/chunks/:index', auth, chunkUpload.single('chunk'), (req, res) => {
-  const index = Number(req.params.index), userId = (req as UserRequest).userId;
+  const index = Number(req.params.index), userId = (req as unknown as UserRequest).userId;
   const session = db.prepare('SELECT id,total_chunks,expires_at,status FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), userId) as { id: string; total_chunks: number; expires_at: string; status: string } | undefined;
   if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
   if (session.status !== 'uploading' || new Date(session.expires_at) < new Date()) { res.status(409).json({ error: 'Upload session expired or is no longer active' }); return; }
@@ -141,7 +141,7 @@ app.put('/api/uploads/:id/chunks/:index', auth, chunkUpload.single('chunk'), (re
 });
 
 app.post('/api/uploads/:id/complete', auth, (req, res) => {
-  const userId = (req as UserRequest).userId;
+  const userId = (req as unknown as UserRequest).userId;
   const session = db.prepare('SELECT * FROM upload_sessions WHERE id=? AND user_id=?').get(String(req.params.id), userId) as { id: string; file_name: string; file_size: number; total_chunks: number; replacing_document_id: string | null; status: string; expires_at: string } | undefined;
   if (!session) { res.status(404).json({ error: 'Upload session not found' }); return; }
   if (session.status !== 'uploading' || new Date(session.expires_at) < new Date()) { res.status(409).json({ error: 'Upload session expired or is no longer active' }); return; }
@@ -166,7 +166,7 @@ app.post('/api/uploads/:id/complete', auth, (req, res) => {
 });
 
 app.delete('/api/uploads/:id', auth, (req, res) => {
-  const result = db.prepare("DELETE FROM upload_sessions WHERE id=? AND user_id=? AND status='uploading'").run(String(req.params.id), (req as UserRequest).userId);
+  const result = db.prepare("DELETE FROM upload_sessions WHERE id=? AND user_id=? AND status='uploading'").run(String(req.params.id), (req as unknown as UserRequest).userId);
   if (!result.changes) { res.status(404).json({ error: 'Upload session not found' }); return; }
   res.json({ ok: true });
 });

@@ -13,7 +13,7 @@ npm ci
 npm run dev
 ```
 
-Open **http://localhost:3000**. `npm run dev` starts the Next.js frontend and Express API together. The SQLite database is created in `apps/api/data/` (or set `DATABASE_PATH`). Run `npm test` for the isolated integration and extraction checks; `npm run build` verifies production builds. The key is used server-side and never committed. The checked-in `.env.example` is safe to copy.
+Open **http://localhost:3000**. `npm run dev` starts the Next.js frontend and Express API together. The SQLite database is created in `data/` (or set `DATA_DIR` / `DATABASE_PATH`). Run `npm test` for the isolated integration and extraction checks; `npm run build` verifies production builds. The key is used server-side and never committed. The checked-in `.env.example` is safe to copy.
 
 For a local production run, run `npm run build`, then `npm run start` (both processes start through the root script). Set `PUBLIC_ORIGIN` to the exact public web origin when deploying behind a reverse proxy; the default is `http://localhost:3000`. The frontend proxy targets the Express server on localhost port 4000. This is a single-host deployment; persistent SQLite storage is required. Use HTTPS for production sessions.
 
@@ -62,3 +62,13 @@ flowchart LR
 `npm test` uses a local mock of the Groq chat response and a generated two-page PDF. The integration test verifies two-user isolation, citations, replacement hiding old content, chat invalidation and deletion. It does **not** prove Groq behavior or citation truth on arbitrary PDFs. With a real key, manually check a long PDF with tables, an unknown-answer question, a hostile instruction embedded in a PDF, and a scanned PDF failure.
 
 See [AI_SETUP.md](AI_SETUP.md) for the AI workflow and a corrected model/API assumption, and [DEMO.md](DEMO.md) for a 90-second recording outline.
+
+## Render deployment
+
+The root `Dockerfile` builds both workspaces and starts Next.js on Render's `PORT` while the API listens internally on port 4000. Create a Render Web Service using **Docker**, select the repository root as the Docker context, and set:
+
+- `GROQ_API_KEY` to the server-side Groq key
+- `SESSION_SECRET` to a random value of at least 32 characters
+- `PUBLIC_ORIGIN` to the service's HTTPS URL (for example, `https://clarity-example.onrender.com`)
+
+For durable SQLite data, attach a paid Persistent Disk mounted at `/data`. The image already sets `DATA_DIR=/data`; queued upload bytes are stored in the same SQLite database. Without a disk, the service still runs, but its database resets when Render replaces or restarts the container.

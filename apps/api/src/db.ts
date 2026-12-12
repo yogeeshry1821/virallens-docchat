@@ -1,11 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-const path = resolve(process.env.DATABASE_PATH || './data/docchat.sqlite');
-mkdirSync(dirname(path), { recursive: true });
-export const db = new DatabaseSync(path);
+// Upload bytes are stored in SQLite, so the database directory also needs to
+// be persistent in production. DATABASE_PATH remains supported for local and
+// test setups that point directly at a database file.
+export const DATA_DIR = resolve(process.env.DATA_DIR || './data');
+export const DB_PATH = resolve(process.env.DATABASE_PATH || join(DATA_DIR, 'docchat.sqlite'));
+mkdirSync(dirname(DB_PATH), { recursive: true });
+export const db = new DatabaseSync(DB_PATH);
 db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=5000;
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL
